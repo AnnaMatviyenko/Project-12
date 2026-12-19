@@ -2,7 +2,7 @@
 /* Версия для GitHub Pages: серверный код на Python выполняется прямо в браузере (Pyodide),
    база SQLite хранится в IndexedDB этого браузера. Запросы интерфейса к /api/... перехватываются здесь. */
 (function () {
-  const PY_FILES = ['db.py', 'logic.py', 'importer.py', 'server.py', 'demo.py'];
+  const PY_FILES = ['db.py', 'logic.py', 'importer.py', 'xlsx_writer.py', 'server.py', 'demo.py'];
   const DB = '/data/data.db';
   const SID = 'sales_sid';
 
@@ -42,9 +42,13 @@ import server, demo
 server.open_db("${DB}")
 demo.seed(server.CON)
 
+import base64
+
 def dispatch_js(method, path, cookie, body):
     code, ctype, data, extra = server.dispatch(method, path, cookie, body.encode("utf-8") if body else b"", False)
-    return [code, ctype, data.decode("utf-8", "replace"), extra.get("Set-Cookie", "")]
+    text_like = ctype.startswith("text/") or "json" in ctype or "javascript" in ctype
+    payload = data.decode("utf-8", "replace") if text_like else base64.b64encode(data).decode("ascii")
+    return [code, ctype, payload, extra.get("Set-Cookie", ""), 0 if text_like else 1, extra.get("Content-Disposition", "")]
 `);
     await sync(false);
     loader.remove();
@@ -63,13 +67,19 @@ def dispatch_js(method, path, cookie, body):
     const sid = localStorage.getItem(SID);
     const fn = py.globals.get('dispatch_js');
     const res = fn(method, url, sid ? 'sid=' + sid : '', opts.body || '');
-    const [code, ctype, text, setCookie] = res.toJs();
+    const [code, ctype, text, setCookie, isB64, disp] = res.toJs();
     res.destroy(); fn.destroy();
     if (setCookie) {
       const m = setCookie.match(/^sid=([^;]*)/);
       if (m && m[1]) localStorage.setItem(SID, m[1]); else localStorage.removeItem(SID);
     }
     if (method !== 'GET') { saving = saving.then(() => sync(false)).catch(() => {}); await saving; }
+    if (isB64) {
+      const bin = atob(text); const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      const h = { 'Content-Type': ctype }; if (disp) h['Content-Disposition'] = disp;
+      return new Response(buf, { status: code, headers: h });
+    }
     return new Response(text, { status: code, headers: { 'Content-Type': ctype } });
   };
 

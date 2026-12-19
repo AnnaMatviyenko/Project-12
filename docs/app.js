@@ -136,8 +136,8 @@ function mount(html, after) { $('#main').innerHTML = html; for (const id of Obje
 const NAV = [
   ['Главное', [['#/', 'Требует внимания', null, 'att'], ['#/dashboard', 'Сводка руководителя']]],
   ['Продажи', [['#/orders', 'Заявки'], ['#/specs', 'Спецификации'], ['#/shipments', 'Отгрузки'], ['#/receivables', 'Дебиторка']]],
-  ['Снабжение', [['#/stock', 'Остатки и дефицит'], ['#/pos', 'Заказы поставщикам'], ['#/receipts', 'Приходы'], ['#/payables', 'Оплаты поставщикам']]],
-  ['Деньги', [['#/payments', 'Оплаты'], ['#/profit', 'Прибыль']]],
+  ['Снабжение', [['#/stock', 'Остатки и дефицит'], ['#/pos', 'Заказы поставщикам'], ['#/receipts', 'Приходы'], ['#/transfers', 'Перемещения'], ['#/payables', 'Оплаты поставщикам']]],
+  ['Деньги', [['#/payments', 'Оплаты'], ['#/expenses', 'Расходы'], ['#/profit', 'Прибыль']]],
   ['Справочники', [['#/products', 'Номенклатура и цены'], ['#/counterparties', 'Контрагенты'], ['#/warehouses', 'Склады']]],
   ['Данные', [['#/import', 'Импорт из 1С'], ['#/migration', 'Перенос данных'], ['#/history', 'История изменений'], ['#/settings', 'Настройки']]],
 ];
@@ -261,6 +261,10 @@ R('/dashboard', async () => {
       <div class="s">из них просрочено: <b class="${d.payable_overdue > 0 ? 'neg' : ''}">${money0(d.payable_overdue)}</b></div>
       ${d.supplier_advance > 0 ? `<div class="s muted">Переплата поставщикам: ${money0(d.supplier_advance)}</div>` : ''}
       <div class="s"><a href="#/payables">График оплат →</a></div></div>
+    <div class="kpi"><div class="t">Доп. расходы за период</div><div class="v">${money0(d.expenses_total)}</div>
+      ${(d.expenses_by_type || []).map((x) => `<div class="s">${esc(x.label)}: <b>${money0(x.amount)}</b></div>`).join('') || '<div class="s muted">Расходов нет</div>'}
+      <div class="s">Прибыль после расходов: <b class="${d.profit_after < 0 ? 'neg' : ''}">${money0(d.profit_after)}</b></div>
+      <div class="s"><a href="#/expenses">Расходы →</a></div></div>
   </div>
   <div class="card"><a href="#/">Требует внимания</a>: ${pill('Критично: ' + (ac.red || 0), 'red')} ${pill('Внимание: ' + (ac.orange || 0), 'orange')}</div>`);
 });
@@ -278,6 +282,8 @@ R('/orders', async () => {
     { k: 'number', t: '№', f: (o) => `<a href="#/orders/${o.id}">${esc(o.number)}</a>` },
     { k: 'date', t: 'Дата', f: (o) => fmtD(o.date) },
     { k: 'customer', t: 'Заказчик' },
+    { k: 'contractor', t: 'Подрядчик', f: (o) => o.contractor_id !== o.customer_id ? esc(o.contractor) : '<span class="muted">= заказчик</span>' },
+    { k: 'curator', t: 'Куратор', f: (o) => o.curator ? esc(o.curator) : '<span class="neg small">не указан</span>' },
     { k: 'warehouse', t: 'Склад' },
     { k: 'desired_date', t: 'Отгрузить до', f: (o) => o.overdue_ship ? `<span class="neg">${fmtD(o.desired_date)}</span>` : fmtD(o.desired_date) },
     { k: 'eff_status', t: 'Статус', v: (o) => o.status_label, f: (o) => pill(o.status_label, ORDER_PILL[o.eff_status]) },
@@ -355,8 +361,10 @@ R('/orders/(new|\\d+)', async (id) => {
   const specs = S.meta.specs.filter((s) => s.kind === 'customer' && (!o.customer_id || s.counterparty_id === o.customer_id));
   const st = S.meta.order_statuses;
   const shipCols = [
-    { k: 'doc_no', t: 'Документ 1С', f: (s) => `<a href="#/shipments/${s.id}">${esc(s.doc_no)}</a>` },
+    { k: 'doc_no', t: 'Документ', f: (s) => `<a href="#/shipments/${s.id}">${esc(s.doc_no)}</a>` },
     { k: 'doc_date', t: 'Дата', f: (s) => fmtD(s.doc_date) },
+    { k: 'source', t: 'Источник', v: (s) => s.source_label, f: (s) => pill(s.source_label, s.source === 'manual' ? 'blue' : '') },
+    { k: 'docs_label', t: 'Документы', f: (s) => s.docs_complete ? pill('все', 'green') : `<span class="small">нет: ${esc(s.docs_label)}</span>` },
     { k: 'lines', t: 'Позиции', v: (s) => s.lines.length, f: (s) => s.lines.map((l) => `${esc(l.product)} — ${qty(l.qty)} ${esc(l.unit || '')}`).join('<br>') },
     { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (s) => money(s.amount) },
     { k: 'due_date', t: 'Срок оплаты', f: (s) => s.overdue ? `<span class="neg">${fmtD(s.due_date)}</span>` : fmtD(s.due_date) },
@@ -371,7 +379,9 @@ R('/orders/(new|\\d+)', async (id) => {
       <div class="form-grid">
         <label>Номер<input name="number" value="${esc(o.number || '')}" placeholder="автоматически"></label>
         <label>Дата<input name="date" type="date" value="${esc(o.date)}" required></label>
-        <label>Заказчик<select name="customer_id" required onchange="ordCustomerChanged(this.value)">${options(customers, o.customer_id, { empty: '— выберите —' })}</select></label>
+        <label>Заказчик (платит)<select name="customer_id" required onchange="ordCustomerChanged(this.value)">${options(customers, o.customer_id, { empty: '— выберите —' })}</select></label>
+        <label title="Получает товар по доверенности; по умолчанию — заказчик">Подрядчик (получатель)<select name="contractor_id" id="ordContractor">${options(S.meta.counterparties, o.contractor_id || o.customer_id, { empty: '— как заказчик —' })}</select></label>
+        <label>Куратор (фамилия) *<input name="curator" value="${esc(o.curator || '')}" required placeholder="обязательно"></label>
         <label>Склад<select name="warehouse_id" required>${options(S.meta.warehouses, o.warehouse_id)}</select></label>
         <label>Желаемая дата отгрузки<input name="desired_date" type="date" value="${esc(o.desired_date || '')}"></label>
         <label>Спецификация<select name="spec_id" id="ordSpec">${options(specs, o.spec_id, { empty: '— нет —', label: (s) => `${s.number} (${S.meta.spec_statuses[s.status]})` })}</select></label>
@@ -390,14 +400,18 @@ R('/orders/(new|\\d+)', async (id) => {
       <label>Статус<select id="ordStatus">${S.meta.order_manual.map((k) => `<option value="${k}" ${o.status === k ? 'selected' : ''}>${st[k]}</option>`).join('')}</select></label>
       <button class="btn" onclick="ordSetStatus()">Установить статус</button>
       <span class="spacer"></span>
+      ${o.active && o.total_remaining > 0 ? `<button class="btn primary" onclick="S.prefill={kind:'ship',order_id:${o.id}};location.hash='#/shipments/new'">Оформить отгрузку</button>` : ''}
       <button class="btn primary" onclick="ordReserve('all')">Зарезервировать</button>
       <button class="btn" onclick="ordReserve('clear')">Снять резерв</button>
       <button class="btn" onclick="ordReprice()">Пересчитать по текущему закупу</button>
       <button class="btn danger" onclick="ordDelete()">Удалить</button></div>
-      <div class="muted small" style="margin-top:8px">«Частично отгружена», «Отгружена» и «Закрыта» выставляются автоматически по отгрузкам и оплатам из 1С. Резерв действует только на неотгруженную часть.</div>
+      <div class="muted small" style="margin-top:8px">«Частично отгружена», «Отгружена» и «Закрыта» выставляются автоматически по отгрузкам и оплатам. Резерв действует только на неотгруженную часть; приход на склад заявки резервирует товар автоматически.</div>
       <div id="ordReserveMsg"></div></div>
-    <h2>Отгрузки (из 1С)</h2>${table('oship', shipCols, o.shipments, { empty: 'Отгрузок ещё не было', noSearch: true, file: 'otgruzki_' + o.number })}
-    <div class="card small">Отгружено на ${money(o.shipped_amount)} · оплачено ${money(o.paid)} · долг <b>${money(o.debt)}</b></div>
+    <h2>Отгрузки</h2>${table('oship', shipCols, o.shipments, { empty: 'Отгрузок ещё не было', noSearch: true, file: 'otgruzki_' + o.number })}
+    <div class="card small">Отгружено на ${money(o.shipped_amount)} · оплачено ${money(o.paid)} · долг <b>${money(o.debt)}</b> (числится на заказчике)</div>
+    <div class="row"><h2>Дополнительные расходы</h2><span class="spacer"></span><button class="btn small" onclick="expForm(null, {order_id:${o.id}, warehouse_id:${o.warehouse_id}})">+ Расход</button></div>
+    ${table('oexp', expCols(), o.expenses, { empty: 'Расходов по заявке нет', noSearch: true, noTools: true })}
+    <div class="card small">Плановая прибыль ${money(o.plan_profit)} − расходы ${money(o.expenses_total)} = <b class="${o.plan_profit_after < 0 ? 'neg' : ''}">${money(o.plan_profit_after)}</b> (плановая прибыль после расходов)</div>
     ${historyBlock(o.history)}`}
   </div>`, () => { ordRenderLines(); if (isNew) ordLineAdd(); });
 });
@@ -406,8 +420,15 @@ function historyBlock(h) {
   return `<h2>История изменений</h2><div class="card"><table><thead><tr><th>Когда</th><th>Кто</th><th>Что</th><th>Было</th><th>Стало</th></tr></thead><tbody>
     ${h.map((x) => `<tr><td class="nowrap">${fmtD(x.at)}</td><td>${esc(x.user || '')}</td><td>${esc(FIELD_LABEL[x.field] || x.field)}</td><td>${esc(x.old)}</td><td>${esc(x.new)}</td></tr>`).join('')}</tbody></table></div>`;
 }
-const FIELD_LABEL = { status: 'Статус', purchase_price: 'Цена закупа', markup: 'Наценка %', spec_id: 'Спецификация', reserve: 'Резерв', reprice: 'Пересчёт', expected_date: 'Ожидаемая дата прихода', order_id: 'Привязка к заявке', po_id: 'Привязка к заказу', deferral_days: 'Отсрочка, дн.', target: 'Основание оплаты' };
+const FIELD_LABEL = { status: 'Статус', purchase_price: 'Цена закупа', markup: 'Наценка %', spec_id: 'Спецификация', reserve: 'Резерв', reprice: 'Пересчёт', expected_date: 'Ожидаемая дата прихода', order_id: 'Привязка к заявке', po_id: 'Привязка к заказу', deferral_days: 'Отсрочка, дн.', target: 'Основание оплаты',
+  curator: 'Куратор', contractor: 'Подрядчик', auto_reserve: 'Авторезерв', shipment: 'Отгрузка', receipt: 'Приход', created: 'Создан', deleted: 'Удалён', lines: 'Позиции',
+  doc_no: 'Номер', doc_date: 'Дата', warehouse_id: 'Склад', counterparty_id: 'Контрагент', proxy_no: 'Доверенность №', proxy_date: 'Дата доверенности',
+  ttn_no: 'ТТН №', ttn_date: 'Дата ТТН', invoice_no: 'Накладная №', invoice_date: 'Дата накладной', esf_no: 'ЭСФ №', esf_date: 'Дата ЭСФ',
+  signed_date: 'Дата подписания', original_date: 'Оригинал получен', delivery_cost: 'Стоимость доставки', comment: 'Комментарий',
+  date: 'Дата', type: 'Тип', amount: 'Сумма', from_wh: 'Откуда', to_wh: 'Куда' };
 function ordCustomerChanged(cid) {
+  const c = $('#ordContractor'); if (c && (!c.value || c.dataset.prev === c.value)) { c.value = cid; }
+  if (c) c.dataset.prev = cid;
   const specs = S.meta.specs.filter((s) => s.kind === 'customer' && s.counterparty_id === +cid);
   $('#ordSpec').innerHTML = options(specs, null, { empty: '— нет —', label: (s) => `${s.number} (${S.meta.spec_statuses[s.status]})` });
 }
@@ -484,8 +505,10 @@ R('/pos/(new|\\d+)', async (id) => {
   const suppliers = S.meta.counterparties.filter(isSupplier);
   const specs = S.meta.specs.filter((s) => s.kind === 'supplier' && (!p.supplier_id || s.counterparty_id === p.supplier_id));
   const rcCols = [
-    { k: 'doc_no', t: 'Документ 1С', f: (r) => `<a href="#/receipts/${r.id}">${esc(r.doc_no)}</a>` },
+    { k: 'doc_no', t: 'Документ', f: (r) => `<a href="#/receipts/${r.id}">${esc(r.doc_no)}</a>` },
     { k: 'doc_date', t: 'Дата', f: (r) => fmtD(r.doc_date) },
+    { k: 'warehouse', t: 'Склад' },
+    { k: 'source', t: 'Источник', v: (r) => r.source_label, f: (r) => pill(r.source_label, r.source === 'manual' ? 'blue' : '') },
     { k: 'lines', t: 'Позиции', v: (r) => r.lines.length, f: (r) => r.lines.map((l) => `${esc(l.product)} — ${qty(l.qty)} × ${money(l.price)}`).join('<br>') },
     { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (r) => money(r.amount) },
     { k: 'due_date', t: 'Срок оплаты', f: (r) => fmtD(r.due_date) },
@@ -510,9 +533,11 @@ R('/pos/(new|\\d+)', async (id) => {
       <div class="row" style="margin-top:14px"><button class="btn primary">Сохранить</button><span class="muted small">Срок оплаты поставщику = дата прихода + отсрочка поставщика. Предоплата — отдельной датой.</span></div>
     </form>
     ${isNew ? '' : `<div class="card"><div class="row"><label>Статус<select id="poStatus">${S.meta.po_manual.map((k) => `<option value="${k}" ${p.status === k ? 'selected' : ''}>${S.meta.po_statuses[k]}</option>`).join('')}</select></label>
-      <button class="btn" onclick="poSetStatus()">Установить статус</button><span class="spacer"></span><button class="btn danger" onclick="poDelete()">Удалить</button></div>
-      <div class="muted small" style="margin-top:8px">«Частично получен» и «Получен» выставляются автоматически по поступлениям из 1С. Черновики не учитываются в «Ожидается».</div></div>
-    <h2>Приходы (из 1С)</h2>${table('porc', rcCols, p.receipts, { empty: 'Приходов ещё не было', noSearch: true })}
+      <button class="btn" onclick="poSetStatus()">Установить статус</button><span class="spacer"></span>
+      ${p.active && p.total_remaining > 0 ? `<button class="btn primary" onclick="S.prefill={kind:'rc',po_id:${p.id}};location.hash='#/receipts/new'">Принять приход</button>` : ''}
+      <button class="btn danger" onclick="poDelete()">Удалить</button></div>
+      <div class="muted small" style="margin-top:8px">«Частично получен» и «Получен» выставляются автоматически по приходам. Приход можно принять на любой склад — «Ожидается» уменьшится по заказу, товар появится на фактическом складе. Черновики не учитываются в «Ожидается».</div></div>
+    <h2>Приходы</h2>${table('porc', rcCols, p.receipts, { empty: 'Приходов ещё не было', noSearch: true })}
     ${p.ledger.length ? `<h2>Оплаты по заказу</h2>${table('poled', [
       { k: 'doc', t: 'Обязательство' }, { k: 'due', t: 'Срок', f: (x) => x.overdue ? `<span class="neg">${fmtD(x.due)}</span>` : fmtD(x.due) },
       { k: 'amount', t: 'Сумма', num: true, money: true, f: (x) => money(x.amount) }, { k: 'paid', t: 'Оплачено', num: true, money: true, f: (x) => money(x.paid) },
@@ -534,7 +559,7 @@ async function poDelete() { if (!confirm('Удалить заказ?')) return; 
 let SPEC_FILTER = 'unsigned';
 R('/specs', async () => {
   const all = await GET('/api/specs');
-  const f = { unsigned: (s) => !['signed', 'not_required', 'annulled'].includes(s.status), customer: (s) => s.kind === 'customer', supplier: (s) => s.kind === 'supplier', all: () => true };
+  const f = { unsigned: (s) => !['signed', 'not_required', 'annulled'].includes(s.status), nooriginal: (s) => s.original_missing, customer: (s) => s.kind === 'customer', supplier: (s) => s.kind === 'supplier', all: () => true };
   const cols = [
     { k: 'number', t: '№', f: (s) => `<a href="#/specs/${s.id}">${esc(s.number)}</a>` },
     { k: 'kind', t: 'Тип', f: (s) => s.kind === 'customer' ? 'С заказчиком' : 'С поставщиком' },
@@ -542,12 +567,14 @@ R('/specs', async () => {
     { k: 'sign_deadline', t: 'Срок подписания', f: (s) => s.sign_overdue ? `<span class="neg">${fmtD(s.sign_deadline)}</span>` : fmtD(s.sign_deadline) },
     { k: 'valid_until', t: 'Действует до', f: (s) => s.expired ? `<span class="neg">${fmtD(s.valid_until)}</span>` : fmtD(s.valid_until) },
     { k: 'status', t: 'Статус', v: (s) => S.meta.spec_statuses[s.status], f: (s) => pill(S.meta.spec_statuses[s.status], SPEC_PILL[s.status]) },
+    { k: 'signed_date', t: 'Подписана', f: (s) => fmtD(s.signed_date) },
+    { k: 'original_date', t: 'Оригинал', v: (s) => s.original_date || (s.original_missing ? '0' : ''), f: (s) => s.original_date ? fmtD(s.original_date) : (s.original_missing ? `<span class="${s.original_overdue ? 'neg' : 'muted'}">не получен${s.original_wait_days !== null ? ', ' + s.original_wait_days + ' дн.' : ''}</span>` : '—') },
     { k: 'docs_active', t: 'Активных документов', num: true }, { k: 'docs_total', t: 'Всего документов', num: true },
     { k: 'comment', t: 'Комментарий' },
   ];
   mount(`<div class="row"><h1>Спецификации</h1><span class="spacer"></span><a class="btn primary" href="#/specs/new">+ Новая спецификация</a></div>
-    <div class="tabs">${[['unsigned', 'Не подписанные'], ['customer', 'С заказчиками'], ['supplier', 'С поставщиками'], ['all', 'Все']].map(([k, t]) => `<button class="btn ${SPEC_FILTER === k ? 'on' : ''}" onclick="SPEC_FILTER='${k}';router()">${t}</button>`).join('')}</div>
-    ${table('specs', cols, all.filter(f[SPEC_FILTER]), { href: (s) => `#/specs/${s.id}`, file: 'specifikacii', rowCls: (s) => s.sign_overdue ? 'red' : '' })}`);
+    <div class="tabs">${[['unsigned', 'Не подписанные'], ['nooriginal', 'Без оригинала'], ['customer', 'С заказчиками'], ['supplier', 'С поставщиками'], ['all', 'Все']].map(([k, t]) => `<button class="btn ${SPEC_FILTER === k ? 'on' : ''}" onclick="SPEC_FILTER='${k}';router()">${t}</button>`).join('')}</div>
+    ${table('specs', cols, all.filter(f[SPEC_FILTER]), { href: (s) => `#/specs/${s.id}`, file: 'specifikacii', rowCls: (s) => s.sign_overdue ? 'red' : (s.original_overdue ? 'orange' : '') })}`);
 });
 R('/specs/(new|\\d+)', async (id) => {
   const isNew = id === 'new';
@@ -561,6 +588,8 @@ R('/specs/(new|\\d+)', async (id) => {
       <label>Срок подписания<input type="date" name="sign_deadline" value="${esc(s.sign_deadline || '')}"></label>
       <label>Срок действия до<input type="date" name="valid_until" value="${esc(s.valid_until || '')}"></label>
       <label>Статус<select name="status">${Object.entries(S.meta.spec_statuses).map(([k, v]) => `<option value="${k}" ${s.status === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label title="Ставится автоматически при статусе «Подписана», если не указана">Дата подписания<input type="date" name="signed_date" value="${esc(s.signed_date || '')}"></label>
+      <label title="Когда вернулся наш экземпляр с оригинальными подписями">Оригинал получен<input type="date" name="original_date" value="${esc(s.original_date || '')}"></label>
       <label class="wide">Комментарий<input name="comment" value="${esc(s.comment || '')}"></label></div>
       <div class="row" style="margin-top:14px"><button class="btn primary">Сохранить</button><span class="muted small">Рамочная: к одной спецификации можно привязать несколько заявок или заказов (в самой заявке/заказе).</span></div></form>
     ${isNew ? '' : `<h2>Привязанные документы</h2>${table('specdocs', [
@@ -578,15 +607,17 @@ async function specSave(id) {
 /* ============ Остатки и дефицит ============ */
 let STOCK_TAB = 'deficit', STOCK_WH = '';
 R('/stock', async () => {
-  const d = await GET('/api/stock');
+  const [pf, pt] = periodRange(DASH_PERIOD, S.pf, S.pt);
+  const d = await GET(`/api/stock?from=${pf}&to=${pt}`);
   const pick = (r) => STOCK_WH ? r.warehouses.find((w) => w.warehouse_id === +STOCK_WH) : r.total;
   let rowsData = d.rows.map((r) => ({ ...r, c: pick(r) }));
   if (STOCK_TAB === 'deficit') rowsData = rowsData.filter((r) => STOCK_WH ? r.c.deficit : (r.deficit_any || r.total.reorder > 0));
   const N = (k, t, extra = {}) => ({ k, t, num: true, v: (r) => r.c[k], f: (r) => `<span class="${r.c[k] < -0.0001 ? 'neg' : ''}">${qty(r.c[k])}</span>`, ...extra });
   const cols = [
     { k: 'name', t: 'Позиция', f: (r) => `${esc(r.name)} <span class="muted small">${esc(r.code)}</span>` },
-    N('on_hand', 'На складе (1С)'), N('reserved', 'В резерве'), N('available', 'Доступно'), N('demand', 'Потребность'),
-    N('free_after', 'Свободно после заявок'), N('expected', 'Ожидается'), N('forecast', 'Прогноз'),
+    N('on_hand', 'В наличии'), N('reserved', 'В резерве'), N('available', 'Свободно'), N('demand', 'Потребность без резерва'),
+    N('shipped', 'Отгружено'), N('received', 'Пришло'), N('expected_ok', 'Ожидается'), N('delayed', 'Задерживается'), N('in_transit', 'В пути'),
+    N('shortage', 'Не хватает'), N('shortage_after', 'Не хватает с учётом приходов'), N('forecast', 'Прогноз'),
   ];
   if (!STOCK_WH) {
     cols.push({ k: 'min_stock', t: 'Мин. остаток', num: true });
@@ -594,14 +625,16 @@ R('/stock', async () => {
     cols.push({ k: 'wh', t: 'Дефицит по складам', v: (r) => r.warehouses.filter((w) => w.deficit).length, f: (r) => r.warehouses.filter((w) => w.deficit).map((w) => `${esc(w.warehouse)}: <b class="neg">${qty(-w.forecast)}</b>`).join('<br>') || '—' });
   }
   cols.push({ k: 'unit', t: 'Ед.' });
-  mount(`<h1>Остатки и дефицит</h1>
+  mount(`<h1>Остатки и дефицит</h1>${periodPicker()}
     <div class="row" style="margin-bottom:12px"><div class="tabs" style="margin:0">${[['deficit', 'Дефицит и к дозаказу'], ['all', 'Все позиции']].map(([k, t]) => `<button class="btn ${STOCK_TAB === k ? 'on' : ''}" onclick="STOCK_TAB='${k}';router()">${t}</button>`).join('')}</div>
     <label>Склад<select onchange="STOCK_WH=this.value;router()">${options(d.warehouses, STOCK_WH, { empty: 'Все склады' })}</select></label>
     <span class="spacer"></span>${STOCK_TAB === 'deficit' && !STOCK_WH ? '<button class="btn primary" onclick="stockMakePO()">Создать заказ поставщику на «К дозаказу»</button>' : ''}</div>
-    ${table('stock', cols, rowsData, { file: 'ostatki', rowCls: (r) => (r.c.deficit ? 'red' : (!STOCK_WH && r.total.reorder > 0 ? 'orange' : '')), empty: STOCK_TAB === 'deficit' ? 'Дефицита нет' : 'Нет позиций' })}
-    <div class="card small muted">Доступно = На складе − В резерве · Потребность = неотгруженное количество в заявках без резерва · Свободно после заявок = Доступно − Потребность ·
-      Ожидается = заказано − получено по активным заказам поставщикам (кроме черновиков) · Прогноз = Свободно после заявок + Ожидается · К дозаказу = max(0, Мин. остаток − Прогноз).
-      Дефицит: Свободно после заявок &lt; 0 и Прогноз &lt; 0.</div>`);
+    ${table('stock', cols, rowsData, { file: 'ostatki', href: (r) => `#/stock/${r.product_id}`, rowCls: (r) => (r.c.deficit ? 'red' : (!STOCK_WH && r.total.reorder > 0 ? 'orange' : '')), empty: STOCK_TAB === 'deficit' ? 'Дефицита нет' : 'Нет позиций' })}
+    <div class="card small muted">В наличии = остаток последней загрузки 1С + приходы − отгрузки ± перемещения после неё · Свободно = В наличии − В резерве ·
+      Отгружено и Пришло — за выбранный период · Ожидается — заказано − получено по заказам поставщикам, срок не прошёл; Задерживается — срок прошёл ·
+      В пути — перемещения на этот склад · Не хватает = max(0, В резерве + Потребность − В наличии) ·
+      Не хватает с учётом приходов = max(0, −(Свободно − Потребность + Ожидается + Задерживается + В пути)) · Прогноз = Свободно − Потребность + Ожидается + Задерживается + В пути ·
+      К дозаказу = max(0, Мин. остаток − Прогноз). Нажмите на позицию, чтобы открыть карточку товара.</div>`);
   S.stockRows = d.rows;
 });
 function stockMakePO() {
@@ -616,9 +649,12 @@ function stockMakePO() {
 /* ============ Отгрузки и приходы ============ */
 R('/shipments', async () => {
   const all = await GET('/api/shipments');
-  mount(`<h1>Отгрузки (реализации 1С)</h1>${table('ships', [
+  mount(`<div class="row"><h1>Отгрузки</h1><span class="spacer"></span><a class="btn primary" href="#/shipments/new">+ Новая отгрузка</a></div>${table('ships', [
     { k: 'doc_no', t: 'Документ', f: (s) => `<a href="#/shipments/${s.id}">${esc(s.doc_no)}</a>` }, { k: 'doc_date', t: 'Дата', f: (s) => fmtD(s.doc_date) },
-    { k: 'counterparty', t: 'Заказчик' }, { k: 'warehouse', t: 'Склад' },
+    { k: 'source', t: 'Источник', v: (s) => s.source_label, f: (s) => pill(s.source_label, s.source === 'manual' ? 'blue' : '') },
+    { k: 'counterparty', t: 'Заказчик' }, { k: 'contractor', t: 'Подрядчик', f: (s) => s.contractor_id !== s.counterparty_id ? esc(s.contractor) : '<span class="muted">= заказчик</span>' },
+    { k: 'warehouse', t: 'Склад' },
+    { k: 'docs_label', t: 'Документы', f: (s) => s.docs_complete ? pill('все', 'green') : `<span class="small ${s.docs_controlled ? 'neg' : 'muted'}">нет: ${esc(s.docs_label)}</span>` },
     { k: 'order_number', t: 'Заявка', f: (s) => s.order_id ? `<a href="#/orders/${s.order_id}">${esc(s.order_number)}</a>` : pill('Требует привязки', 'orange') },
     { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (s) => money(s.amount) },
     { k: 'due_date', t: 'Срок оплаты', f: (s) => s.overdue ? `<span class="neg">${fmtD(s.due_date)}</span>` : fmtD(s.due_date) },
@@ -627,20 +663,37 @@ R('/shipments', async () => {
 });
 R('/shipments/(\\d+)', async (id) => {
   const s = await GET('/api/shipments/' + id);
-  mount(`<div class="row"><h1>Отгрузка ${esc(s.doc_no)} от ${fmtD(s.doc_date)}</h1><span class="spacer"></span><a class="btn" href="#/shipments">← К списку</a></div>
-    <div class="card"><div class="form-grid"><div><span class="muted small">Заказчик</span><br>${esc(s.counterparty)}</div><div><span class="muted small">Склад</span><br>${esc(s.warehouse)}</div>
-    <div><span class="muted small">Ключ заявки из 1С</span><br>${esc(s.order_key || '—')}</div><div><span class="muted small">Срок оплаты</span><br>${fmtD(s.due_date)}</div>
-    <div><span class="muted small">Сумма / оплачено / долг</span><br>${money(s.amount)} / ${money(s.paid)} / <b>${money(s.debt)}</b></div></div>
-    <div class="row" style="margin-top:14px"><label>Привязка к заявке<select id="shLink">${options(s.candidates, s.order_id, { empty: '— не привязана —', label: (o) => `${o.number} от ${fmtD(o.date)} (осталось ${qty(o.remaining)})` })}</select></label>
-      <button class="btn primary" onclick="shipLink(${s.id})">Сохранить привязку</button></div></div>
+  const manual = s.source === 'manual';
+  const docRow = (k, label) => `<label>${label} №<input name="${k}_no" value="${esc(s[k + '_no'] || '')}"></label><label>Дата<input type="date" name="${k}_date" value="${esc(s[k + '_date'] || '')}"></label>`;
+  const esfLeft = Math.round((new Date(s.esf_due) - new Date(today())) / 864e5);
+  mount(`<div class="row"><h1>Отгрузка ${esc(s.doc_no)} от ${fmtD(s.doc_date)}</h1>${pill(s.source_label, manual ? 'blue' : '')}<span class="spacer"></span>
+      ${manual ? `<a class="btn" href="#/shipments/${s.id}/edit">Изменить</a> <button class="btn danger" onclick="shipDel(${s.id})" ${s.has_payments ? 'disabled title="К отгрузке привязана оплата"' : ''}>Удалить</button>` : ''}
+      <a class="btn" href="#/shipments">← К списку</a></div>
+    <div class="card"><div class="form-grid"><div><span class="muted small">Заказчик (долг)</span><br>${esc(s.counterparty)}</div>
+    <div><span class="muted small">Подрядчик (получатель)</span><br>${esc(s.contractor || '—')}</div><div><span class="muted small">Склад</span><br>${esc(s.warehouse)}</div>
+    <div><span class="muted small">Куратор</span><br>${esc(s.curator || '—')}</div>
+    <div><span class="muted small">Ключ заявки</span><br>${esc(s.order_key || '—')}</div><div><span class="muted small">Срок оплаты</span><br>${fmtD(s.due_date)}</div>
+    <div><span class="muted small">Сумма / оплачено / долг</span><br>${money(s.amount)} / ${money(s.paid)} / <b>${money(s.debt)}</b></div>
+    ${s.comment ? `<div class="wide"><span class="muted small">Комментарий</span><br>${esc(s.comment)}</div>` : ''}</div>
+    ${manual ? '' : `<div class="row" style="margin-top:14px"><label>Привязка к заявке<select id="shLink">${options(s.candidates, s.order_id, { empty: '— не привязана —', label: (o) => `${o.number} от ${fmtD(o.date)} (осталось ${qty(o.remaining)})` })}</select></label>
+      <button class="btn primary" onclick="shipLink(${s.id})">Сохранить привязку</button></div>`}</div>
+    <form id="docF" class="card editor" onsubmit="event.preventDefault();shipDocs(${s.id})"><h3 style="margin-top:0">Документы отгрузки ${s.docs_complete ? pill('полностью оформлена', 'green') : pill('нет: ' + s.docs_label, s.docs_controlled ? 'orange' : '')}</h3>
+      <div class="form-grid">${docRow('proxy', 'Доверенность')}${docRow('ttn', 'ТТН')}${docRow('invoice', 'Накладная')}${docRow('esf', 'ЭСФ')}</div>
+      <div class="row" style="margin-top:12px"><button class="btn primary">Сохранить документы</button>
+      <span class="muted small">Номер и дата заполняются парой. Накладная — в день отгрузки; ЭСФ — до ${fmtD(s.esf_due)}${!s.esf_no && s.docs_controlled ? ` (${esfLeft >= 0 ? 'осталось ' + esfLeft + ' дн.' : '<b class="neg">просрочено на ' + (-esfLeft) + ' дн.</b>'})` : ''}.
+      ${s.docs_controlled ? '' : 'Отгрузка раньше даты начала контроля документов — сигналы не формируются.'}</span></div></form>
     <h2>Позиции</h2>${table('shl', [{ k: 'product', t: 'Позиция' }, { k: 'qty', t: 'Кол-во', num: true }, { k: 'price', t: 'Цена', num: true, f: (l) => money(l.price) },
-    { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (l) => money(l.amount) }, { k: 'cost', t: 'Себестоимость 1С', num: true, f: (l) => l.cost === null ? '—' : money(l.cost) }], s.lines, { noSearch: true })}`);
+    { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (l) => money(l.amount) }, { k: 'cost', t: 'Себестоимость 1С', num: true, f: (l) => l.cost === null ? '—' : money(l.cost) }], s.lines, { noSearch: true })}
+    ${historyBlock(s.history)}`);
 });
+async function shipDocs(id) { await run(() => PUT(`/api/shipments/${id}/docs`, formData($('#docF'))), 'Документы сохранены'); S.dirty = false; router(); }
+async function shipDel(id) { if (!confirm('Удалить отгрузку? Количество вернётся в остаток к отгрузке по заявке.')) return; await run(() => DEL('/api/shipments/' + id), 'Отгрузка удалена'); location.hash = '#/shipments'; }
 async function shipLink(id) { await run(() => POST(`/api/shipments/${id}/link`, { order_id: $('#shLink').value }), 'Привязка сохранена'); router(); }
 R('/receipts', async () => {
   const all = await GET('/api/receipts');
-  mount(`<h1>Приходы (поступления 1С)</h1>${table('rcs', [
+  mount(`<div class="row"><h1>Приходы</h1><span class="spacer"></span><a class="btn primary" href="#/receipts/new">+ Новый приход</a></div>${table('rcs', [
     { k: 'doc_no', t: 'Документ', f: (r) => `<a href="#/receipts/${r.id}">${esc(r.doc_no)}</a>` }, { k: 'doc_date', t: 'Дата', f: (r) => fmtD(r.doc_date) },
+    { k: 'source', t: 'Источник', v: (r) => r.source_label, f: (r) => pill(r.source_label, r.source === 'manual' ? 'blue' : '') },
     { k: 'counterparty', t: 'Поставщик' }, { k: 'warehouse', t: 'Склад' },
     { k: 'po_number', t: 'Заказ', f: (r) => r.po_id ? `<a href="#/pos/${r.po_id}">${esc(r.po_number)}</a>` : pill('Требует привязки', 'orange') },
     { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (r) => money(r.amount) },
@@ -651,7 +704,10 @@ R('/receipts', async () => {
 R('/receipts/(\\d+)', async (id) => {
   const r = await GET('/api/receipts/' + id);
   const diff = r.lines.filter((l) => l.price && Math.abs(l.price - l.current_purchase) > 0.001);
-  mount(`<div class="row"><h1>Приход ${esc(r.doc_no)} от ${fmtD(r.doc_date)}</h1><span class="spacer"></span><a class="btn" href="#/receipts">← К списку</a></div>
+  const manual = r.source === 'manual';
+  mount(`<div class="row"><h1>Приход ${esc(r.doc_no)} от ${fmtD(r.doc_date)}</h1>${pill(r.source_label, manual ? 'blue' : '')}<span class="spacer"></span>
+    ${manual ? `<a class="btn" href="#/receipts/${r.id}/edit">Изменить</a> <button class="btn danger" onclick="rcDel(${r.id})" ${r.has_payments ? 'disabled title="К приходу привязана оплата"' : ''}>Удалить</button>` : ''}
+    <a class="btn" href="#/receipts">← К списку</a></div>
     <div class="card"><div class="form-grid"><div><span class="muted small">Поставщик</span><br>${esc(r.counterparty)}</div><div><span class="muted small">Склад</span><br>${esc(r.warehouse)}</div>
     <div><span class="muted small">Ключ заказа из 1С</span><br>${esc(r.po_key || '—')}</div><div><span class="muted small">Срок оплаты</span><br>${fmtD(r.due_date)}</div>
     <div><span class="muted small">Сумма / к оплате</span><br>${money(r.amount)} / <b>${money(r.debt)}</b></div></div>
@@ -660,8 +716,10 @@ R('/receipts/(\\d+)', async (id) => {
     <h2>Позиции</h2>${table('rcl', [{ k: 'product', t: 'Позиция' }, { k: 'qty', t: 'Кол-во', num: true }, { k: 'price', t: 'Цена прихода', num: true, f: (l) => money(l.price) },
     { k: 'current_purchase', t: 'Закуп в номенклатуре', num: true, f: (l) => `<span class="${Math.abs(l.price - l.current_purchase) > 0.001 ? 'neg' : ''}">${money(l.current_purchase)}</span>` },
     { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (l) => money(l.amount) }], r.lines, { noSearch: true })}
-    ${diff.length && canPrice() ? `<div class="warn">Цена прихода отличается от цены закупа в номенклатуре по ${diff.length} поз. <button class="btn small" onclick="rcPrices(${r.id})">Обновить цену закупа в номенклатуре</button></div>` : ''}`);
+    ${diff.length && canPrice() ? `<div class="warn">Цена прихода отличается от цены закупа в номенклатуре по ${diff.length} поз. <button class="btn small" onclick="rcPrices(${r.id})">Обновить цену закупа в номенклатуре</button></div>` : ''}
+    ${historyBlock(r.history)}`);
 });
+async function rcDel(id) { if (!confirm('Удалить приход? Остаток склада и «Ожидается» по заказу пересчитаются.')) return; await run(() => DEL('/api/receipts/' + id), 'Приход удалён'); location.hash = '#/receipts'; }
 async function rcLink(id) { await run(() => POST(`/api/receipts/${id}/link`, { po_id: $('#rcLink').value }), 'Привязка сохранена'); router(); }
 async function rcPrices(id) { const r = await run(() => POST(`/api/receipts/${id}/update-prices`, {})); toast(`Обновлено цен: ${r.updated}`); router(); }
 
@@ -857,13 +915,13 @@ function aliasTarget(a) {
   return list.find((x) => x.id === a.target_id)?.name || '—';
 }
 async function aliasDel(kind, ext) { await run(() => DEL(`/api/aliases?kind=${encodeURIComponent(kind)}&ext=${encodeURIComponent(ext)}`), 'Удалено'); router(); }
-const STAT_LABEL = { new: 'новых', updated: 'обновлено', applied: 'записей', warehouses: 'складов', skipped: 'пропущено', skipped_docs: 'пропущено документов', skipped_lines: 'пропущено строк', unlinked: 'без привязки', skipped_existing: 'уже были' };
+const STAT_LABEL = { new: 'новых', updated: 'обновлено', applied: 'записей', warehouses: 'складов', skipped: 'пропущено', skipped_docs: 'пропущено документов', skipped_lines: 'пропущено строк', unlinked: 'без привязки', skipped_existing: 'уже были', exists_manual: 'уже внесены вручную (не изменены)', auto_reserved: 'автоматических резервов' };
 const impStats = (s) => Object.entries(s).map(([k, v]) => `${STAT_LABEL[k] || k}: ${v}`).join(', ') || '—';
 function impPreviewHtml(p) {
   if (p.error) return `<div class="warn red">${esc(p.error)}</div>${p.headers?.length ? `<div class="card small">Найденные заголовки: ${p.headers.filter(Boolean).map(esc).join(' · ')}</div>` : ''}`;
   const um = p.unmatched; const umCount = um.product.length + um.warehouse.length + um.counterparty.length;
   const sumLine = p.kind === 'stock' ? `Строк: <b>${p.rows}</b> · склады в файле: ${p.warehouses.map(esc).join(', ') || '—'} (остатки по ним будут заменены)`
-    : (p.docs !== undefined ? `Документов: <b>${p.docs}</b> · новых: <b>${p.new}</b> · обновится: <b>${p.updated}</b>${p.unlinked !== undefined ? ` · без привязки к ${p.kind === 'sales' ? 'заявке' : 'заказу'}: <b>${p.unlinked}</b>` : ''}${p.skipped_existing ? ` · уже есть: ${p.skipped_existing}` : ''}`
+    : (p.docs !== undefined ? `Документов: <b>${p.docs}</b> · новых: <b>${p.new}</b> · обновится: <b>${p.updated}</b>${p.unlinked !== undefined ? ` · без привязки к ${p.kind === 'sales' ? 'заявке' : 'заказу'}: <b>${p.unlinked}</b>` : ''}${p.skipped_existing ? ` · уже есть: ${p.skipped_existing}` : ''}${p.exists_manual ? ` · <b>уже есть (внесены вручную, импорт их не изменит): ${p.exists_manual}</b>` : ''}`
       : `Строк: <b>${p.rows}</b> · новых: <b>${p.new}</b> · обновится: <b>${p.updated}</b>${p.bad_direction ? ` · <span class="neg">не распознано направление: ${p.bad_direction}</span>` : ''}`);
   const umHtml = (kind, list) => list.map((u, i) => `<tr><td>${esc(ALIAS_KIND[kind])}</td><td><b>${esc(u.ext)}</b> ${u.name ? `<span class="muted">${esc(u.name)}</span>` : ''}</td>
     <td><select id="um-${kind}-${i}">${options(kind === 'product' ? S.meta.products : kind === 'warehouse' ? S.meta.warehouses : S.meta.counterparties, null, { empty: '— выберите —', label: (x) => x.code ? `${x.name} (${x.code})` : x.name })}</select></td>
@@ -872,7 +930,7 @@ function impPreviewHtml(p) {
     ${umCount ? `<div class="warn">Не удалось сопоставить ${umCount} знач. Привяжите их один раз — дальше сопоставление запомнится. Несопоставленные строки при применении будут пропущены.</div>
       <table><thead><tr><th>Справочник</th><th>Значение в файле</th><th>Сопоставить с</th><th></th></tr></thead><tbody>${umHtml('product', um.product)}${umHtml('warehouse', um.warehouse)}${umHtml('counterparty', um.counterparty)}</tbody></table>` : '<div class="muted small" style="margin:8px 0">Все значения сопоставлены.</div>'}
     <h3>Первые строки</h3><div class="tbl-wrap"><table><thead><tr>${Object.values(p.fields).map((f) => `<th>${esc(f)}</th>`).join('')}</tr></thead><tbody>
-      ${p.sample.map((r) => `<tr>${Object.keys(p.fields).map((f) => `<td>${esc(f === 'date' || f === 'desired_date' ? fmtD(r[f]) : f === 'direction' ? ({ in: 'входящая', out: 'исходящая' }[r[f]] || '?') : (r[f] ?? ''))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+      ${p.sample.map((r) => `<tr>${Object.keys(p.fields).map((f) => `<td>${esc(f === 'date' || f.endsWith('_date') ? (r[f] ? fmtD(r[f]) : '') : f === 'direction' ? ({ in: 'входящая', out: 'исходящая' }[r[f]] || '?') : (r[f] ?? ''))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
     <div class="row" style="margin-top:14px"><button class="btn primary" onclick="impApply()">Применить импорт</button><button class="btn" onclick="IMP.preview=null;router()">Отмена</button></div></div>`;
 }
 async function impPreview() {
@@ -904,7 +962,7 @@ function impTemplate() {
 }
 async function tplSave() { await run(() => POST('/api/import/template', { kind: IMP.kind, template: formData($('#tplF')) }), 'Шаблон сохранён'); closeModal(); router(); }
 R('/import', () => importPage(['stock', 'sales', 'receipts', 'payments'], 'Импорт из 1С',
-  `<div class="card small">Раз в день (утром) выгрузите из 1С отчёты в Excel или CSV и загрузите здесь. Повторная загрузка того же файла безопасна: документ с тем же номером и датой обновляется, а не дублируется.
+  `<div class="card small">Ежедневно загружайте из 1С <b>остатки</b> и <b>оплаты</b>. Отгрузки и приходы менеджеры вносят в приложении в день события; импорт реализаций и поступлений — запасной способ (документ, уже внесённый вручную, импорт не перезаписывает). Выгрузите отчёты в Excel или CSV и загрузите здесь. Повторная загрузка того же файла безопасна: документ с тем же номером и датой обновляется, а не дублируется.
   Чтобы реализация автоматически привязалась к заявке, укажите номер заявки (например, <b>${esc(S.meta.settings.order_prefix)}0012</b>) в «Заказе покупателя» или комментарии документа 1С; для поступлений — номер заказа поставщику.</div>`));
 R('/migration', () => importPage(['products', 'orders'], 'Перенос данных из Excel и Google-таблицы',
   `<div class="card small">Однократная загрузка: текущие цены из Excel (номенклатура обновляется по коду) и открытые заявки из Google-таблицы (одна строка = одна позиция заявки; заявки с уже существующим номером пропускаются).
@@ -913,8 +971,8 @@ R('/migration', () => importPage(['products', 'orders'], 'Перенос дан�
 /* ============ История, настройки ============ */
 R('/history', async () => {
   const h = await GET('/api/history');
-  const ENT = { order: 'Заявка', po: 'Заказ поставщику', spec: 'Спецификация', product: 'Номенклатура', counterparty: 'Контрагент', shipment: 'Отгрузка', receipt: 'Приход', payment: 'Оплата' };
-  const link = (x) => ({ order: `#/orders/${x.entity_id}`, po: `#/pos/${x.entity_id}`, spec: `#/specs/${x.entity_id}`, shipment: `#/shipments/${x.entity_id}`, receipt: `#/receipts/${x.entity_id}` }[x.entity]);
+  const ENT = { order: 'Заявка', po: 'Заказ поставщику', spec: 'Спецификация', product: 'Номенклатура', counterparty: 'Контрагент', shipment: 'Отгрузка', receipt: 'Приход', payment: 'Оплата', transfer: 'Перемещение', expense: 'Расход' };
+  const link = (x) => ({ order: `#/orders/${x.entity_id}`, po: `#/pos/${x.entity_id}`, spec: `#/specs/${x.entity_id}`, shipment: `#/shipments/${x.entity_id}`, receipt: `#/receipts/${x.entity_id}`, transfer: `#/transfers/${x.entity_id}`, expense: '#/expenses' }[x.entity]);
   mount(`<h1>История изменений</h1>${table('hist', [{ k: 'at', t: 'Когда', f: (x) => fmtD(x.at) }, { k: 'user', t: 'Кто' },
     { k: 'entity', t: 'Объект', f: (x) => link(x) ? `<a href="${link(x)}">${ENT[x.entity] || x.entity} #${x.entity_id}</a>` : `${ENT[x.entity] || x.entity} #${x.entity_id}` },
     { k: 'field', t: 'Поле', f: (x) => esc(FIELD_LABEL[x.field] || x.field) }, { k: 'old', t: 'Было' }, { k: 'new', t: 'Стало' }], h, { file: 'istoriya' })}`);
@@ -922,12 +980,15 @@ R('/history', async () => {
 R('/settings', async () => {
   const st = S.meta.settings; const dir = S.user.role === 'director';
   const T = [['threshold_receivable_soon', 'Дебиторка скоро — за сколько дней до срока'], ['threshold_payable_week', 'Оплаты поставщикам — за сколько дней'],
-    ['threshold_stale_order', 'Заявка без движения — дольше скольких дней'], ['threshold_spec_expiring', 'Истекает спецификация — за сколько дней'], ['threshold_import_stale', 'Импорт устарел — больше скольких рабочих дней']];
+    ['threshold_stale_order', 'Заявка без движения — дольше скольких дней'], ['threshold_spec_expiring', 'Истекает спецификация — за сколько дней'], ['threshold_import_stale', 'Импорт устарел — больше скольких рабочих дней'],
+    ['threshold_esf_days', 'ЭСФ — не позднее скольких дней с отгрузки'], ['threshold_esf_warn', 'ЭСФ — предупреждать за сколько дней до срока'], ['threshold_spec_original', 'Оригинал спецификации — ждать не дольше скольких дней']];
+  const P = [['order_prefix', 'Префикс номера заявки'], ['po_prefix', 'Префикс номера заказа поставщику'], ['shipment_prefix', 'Префикс номера отгрузки'], ['receipt_prefix', 'Префикс номера прихода'], ['transfer_prefix', 'Префикс номера перемещения']];
   mount(`<h1>Настройки</h1>
     <form id="setF" class="card" onsubmit="event.preventDefault();setSave()"><h3 style="margin-top:0">Пороги «Требует внимания»</h3><div class="form-grid">
       ${T.map(([k, l]) => `<label>${l}<input name="${k}" inputmode="numeric" value="${esc(st[k])}" ${dir ? '' : 'disabled'}></label>`).join('')}
-      <label>Префикс номера заявки<input name="order_prefix" value="${esc(st.order_prefix)}" ${dir ? '' : 'disabled'}></label>
-      <label>Префикс номера заказа поставщику<input name="po_prefix" value="${esc(st.po_prefix)}" ${dir ? '' : 'disabled'}></label></div>
+      ${P.map(([k, l]) => `<label>${l}<input name="${k}" value="${esc(st[k] || '')}" ${dir ? '' : 'disabled'}></label>`).join('')}
+      <label title="Отгрузки раньше этой даты не дают сигналов по документам">Контролировать документы с даты<input type="date" name="docs_control_from" value="${esc(st.docs_control_from || '')}" ${dir ? '' : 'disabled'}></label>
+      <label class="check"><input type="checkbox" name="auto_reserve_on_receipt" ${+st.auto_reserve_on_receipt ? 'checked' : ''} ${dir ? '' : 'disabled'}> Приход и перемещение автоматически закрывают дефицит (резерв под заявки)</label></div>
       ${dir ? '<div class="row" style="margin-top:14px"><button class="btn primary">Сохранить</button></div>' : '<div class="muted small" style="margin-top:8px">Меняет руководитель.</div>'}</form>
     <form id="pwF" class="card" onsubmit="event.preventDefault();pwSave()"><h3 style="margin-top:0">Сменить мой пароль</h3><div class="form-grid">
       <label>Текущий пароль<input type="password" name="old" required autocomplete="current-password"></label><label>Новый пароль (от 6 символов)<input type="password" name="new" required autocomplete="new-password"></label></div>
@@ -954,5 +1015,315 @@ function userNew() {
 async function userCreate() { await run(() => POST('/api/users', formData($('#uN'))), 'Пользователь создан'); closeModal(); router(); }
 async function userDel(id) { if (!confirm('Удалить пользователя? Он больше не сможет войти.')) return; await run(() => DEL('/api/users/' + id), 'Удалено'); closeModal(); router(); }
 async function userSave(id) { await run(() => PUT('/api/users/' + id, formData($('#uF'))), 'Сохранено'); closeModal(); router(); }
+
+/* ============ Выгрузка всех данных в Excel ============ */
+async function exportAll() {
+  try {
+    toast('Готовим файл…');
+    const r = await fetch('/api/export.xlsx', { credentials: 'same-origin' });
+    if (!r.ok) { let m = `Ошибка ${r.status}`; try { m = (await r.json()).error || m; } catch (e) { /* пусто */ } throw new Error(m); }
+    const blob = await r.blob();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = `dannye_${today()}.xlsx`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('Файл скачан');
+  } catch (e) { toast(e.message, true); }
+}
+$('#exportAll').onclick = exportAll;
+
+const pairInputs = (k, label, v = {}, req = false) => `<label>${label} №${req ? ' *' : ''}<input name="${k}_no" value="${esc(v[k + '_no'] || '')}" ${req ? 'required' : ''}></label>
+  <label>Дата ${label.toLowerCase()}${req ? ' *' : ''}<input type="date" name="${k}_date" value="${esc(v[k + '_date'] || '')}" ${req ? 'required' : ''}></label>`;
+const warnList = (w) => (w || []).map((x) => `<div class="warn">⚠️ ${esc(x)}</div>`).join('');
+
+/* ============ Отгрузка: ручной ввод ============ */
+R('/shipments/(new|\\d+/edit)', async (id) => {
+  const isNew = id === 'new';
+  let sh = { doc_date: today(), lines: [] };
+  if (!isNew) sh = await GET('/api/shipments/' + parseInt(id, 10));
+  if (!isNew && sh.source !== 'manual') { location.hash = '#/shipments/' + sh.id; return; }
+  const orders = (await GET('/api/orders')).filter((o) => o.active && (o.total_remaining > 0 || o.id === sh.order_id));
+  let oid = sh.order_id || null;
+  if (isNew && S.prefill && S.prefill.kind === 'ship') { oid = S.prefill.order_id; S.prefill = null; }
+  ED = { kind: 'ship', id: isNew ? null : sh.id, order: null, lines: [], own: {} };
+  for (const l of sh.lines) ED.own[l.product_id] = (ED.own[l.product_id] || 0) + l.qty;
+  mount(`<div class="editor"><div class="row"><h1>${isNew ? 'Оформить отгрузку' : 'Отгрузка ' + esc(sh.doc_no)}</h1><span class="spacer"></span>
+      <a class="btn" href="${isNew ? '#/shipments' : '#/shipments/' + sh.id}">← Назад</a></div>
+    <form id="shF" class="card" onsubmit="event.preventDefault();shipSave()"><div class="form-grid">
+      <label>Номер<input name="doc_no" value="${esc(sh.doc_no || '')}" placeholder="автоматически (${esc(S.meta.settings.shipment_prefix)}0001)"></label>
+      <label>Дата отгрузки<input type="date" name="doc_date" value="${esc(sh.doc_date)}" required></label>
+      <label class="wide">Заявка *<select name="order_id" id="shOrder" required onchange="shipOrder(this.value)">${options(orders, oid, { empty: '— выберите заявку —', label: (o) => `${o.number} · ${o.customer}${o.contractor_id !== o.customer_id ? ' / ' + o.contractor : ''} · осталось ${qty(o.total_remaining)}` })}</select></label>
+      <label>Склад отгрузки<select name="warehouse_id" id="shWh">${options(S.meta.warehouses, sh.warehouse_id)}</select></label>
+      <div id="shParties" class="wide muted small"></div>
+      ${pairInputs('proxy', 'Доверенность', sh, true)}${pairInputs('ttn', 'ТТН', sh, true)}
+      ${pairInputs('invoice', 'Накладная', sh)}${pairInputs('esf', 'ЭСФ', sh)}
+      <label class="wide">Комментарий<input name="comment" value="${esc(sh.comment || '')}"></label></div>
+      <h3>Позиции</h3><div class="tbl-wrap"><table><thead><tr><th>Позиция</th><th class="num">Осталось по заявке</th><th>Отгрузить</th><th></th><th>Цена</th><th class="num">Сумма</th></tr></thead><tbody id="shLines"><tr><td colspan="6" class="empty">Выберите заявку</td></tr></tbody></table></div>
+      <div class="row" style="margin-top:10px"><span class="muted small">Обязательны доверенность и ТТН. Накладную и ЭСФ можно внести позже в карточке отгрузки. Отгружать можно частями — каждая часть отдельной отгрузкой со своей ТТН.</span><span class="spacer"></span><span id="shTotal"></span></div>
+      <div class="row" style="margin-top:14px"><button class="btn primary">${isNew ? 'Оформить отгрузку' : 'Сохранить'}</button></div></form></div>`,
+  () => { if (oid) shipOrder(oid, isNew ? null : sh); });
+});
+async function shipOrder(oid, sh) {
+  if (!oid) { ED.order = null; ED.lines = []; $('#shLines').innerHTML = '<tr><td colspan="6" class="empty">Выберите заявку</td></tr>'; return; }
+  const o = await GET('/api/orders/' + oid); ED.order = o;
+  if (!sh) $('#shWh').value = o.warehouse_id;
+  $('#shParties').innerHTML = `Заказчик (долг): <b>${esc(o.customer)}</b> · подрядчик (доверенность): <b>${esc(o.contractor)}</b> · куратор: <b>${esc(o.curator || '—')}</b>`;
+  const byProd = {};
+  for (const l of o.lines) {
+    const b = byProd[l.product_id] = byProd[l.product_id] || { product_id: l.product_id, product: l.product, unit: l.unit, remaining: 0, price: l.sale_price };
+    b.remaining += l.remaining;
+  }
+  ED.lines = Object.values(byProd).map((b) => {
+    const own = ED.own[b.product_id] || 0; const mine = sh ? sh.lines.find((x) => x.product_id === b.product_id) : null;
+    return { ...b, remaining: b.remaining + own, qty: mine ? mine.qty : (sh ? '' : b.remaining + own), price: mine ? mine.price : b.price };
+  }).filter((l) => l.remaining > 0);
+  shipRender();
+}
+function shipRender() {
+  $('#shLines').innerHTML = ED.lines.map((l, i) => `<tr><td>${esc(l.product)}</td><td class="num">${qty(l.remaining)}</td>
+    <td><input value="${esc(l.qty)}" inputmode="decimal" oninput="ED.lines[${i}].qty=this.value;shipTotal()"></td><td>${esc(l.unit || '')}</td>
+    <td><input value="${esc(l.price)}" inputmode="decimal" oninput="ED.lines[${i}].price=this.value;shipTotal()"></td><td class="num" id="shs-${i}"></td></tr>`).join('') || '<tr><td colspan="6" class="empty">По заявке всё отгружено</td></tr>';
+  shipTotal();
+}
+function shipTotal() {
+  let t = 0; ED.lines.forEach((l, i) => { const s = num(l.qty) * num(l.price); t += s; const el = $(`#shs-${i}`); if (el) el.textContent = money(s); });
+  $('#shTotal').innerHTML = `Сумма отгрузки: <b>${money(t)}</b>`;
+}
+async function shipSave() {
+  const b = formData($('#shF'));
+  b.lines = ED.lines.filter((l) => num(l.qty) > 0).map((l) => ({ product_id: l.product_id, qty: num(l.qty), price: num(l.price) }));
+  const r = await run(() => ED.id ? PUT('/api/shipments/' + ED.id, b) : POST('/api/shipments', b), ED.id ? 'Отгрузка сохранена' : 'Отгрузка оформлена');
+  S.dirty = false; const sid = ED.id || r.id;
+  location.hash = '#/shipments/' + sid;
+  if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings.join(' · '), true), 400);
+}
+
+/* ============ Приход: ручной ввод ============ */
+R('/receipts/(new|\\d+/edit)', async (id) => {
+  const isNew = id === 'new';
+  let rc = { doc_date: today(), lines: [] };
+  if (!isNew) rc = await GET('/api/receipts/' + parseInt(id, 10));
+  if (!isNew && rc.source !== 'manual') { location.hash = '#/receipts/' + rc.id; return; }
+  const pos = (await GET('/api/pos')).filter((p) => (p.active && p.status !== 'draft') || p.id === rc.po_id);
+  let poId = rc.po_id || null;
+  if (isNew && S.prefill && S.prefill.kind === 'rc') { poId = S.prefill.po_id; S.prefill = null; }
+  ED = { kind: 'rc', id: isNew ? null : rc.id, lines: rc.lines.map((l) => ({ product_id: l.product_id, qty: l.qty, price: l.price })) };
+  mount(`<div class="editor"><div class="row"><h1>${isNew ? 'Принять приход' : 'Приход ' + esc(rc.doc_no)}</h1><span class="spacer"></span>
+      <a class="btn" href="${isNew ? '#/receipts' : '#/receipts/' + rc.id}">← Назад</a></div>
+    <form id="rcF" class="card" onsubmit="event.preventDefault();rcSave()"><div class="form-grid">
+      <label>Номер<input name="doc_no" value="${esc(rc.doc_no || '')}" placeholder="автоматически (${esc(S.meta.settings.receipt_prefix)}0001)"></label>
+      <label>Дата прихода<input type="date" name="doc_date" value="${esc(rc.doc_date)}" required></label>
+      <label class="wide">Заказ поставщику (необязательно)<select name="po_id" id="rcPo" onchange="rcPo(this.value, true)">${options(pos, poId, { empty: '— без заказа —', label: (p) => `${p.number} · ${p.supplier} · ${p.warehouse} · ожидается ${qty(p.total_remaining)}` })}</select></label>
+      <label>Поставщик *<select name="counterparty_id" id="rcSup" required>${options(S.meta.counterparties.filter(isSupplier), rc.counterparty_id, { empty: '— выберите —' })}</select></label>
+      <label title="Фактический склад, куда пришёл товар">Склад прихода *<select name="warehouse_id" id="rcWh" required>${options(S.meta.warehouses, rc.warehouse_id || S.meta.warehouses[0]?.id)}</select></label>
+      <label class="wide">Комментарий<input name="comment" value="${esc(rc.comment || '')}"></label></div>
+      <h3>Позиции</h3><div class="tbl-wrap"><table><thead><tr><th>Позиция</th><th class="num">Ожидается по заказу</th><th>Принято</th><th></th><th>Цена</th><th class="num">Сумма</th><th></th></tr></thead><tbody id="rcLines"></tbody></table></div>
+      <div class="row" style="margin-top:10px"><button type="button" class="btn" onclick="ED.lines.push({product_id:'',qty:'',price:''});rcRender()">+ Строка</button>
+        <span class="muted small">Можно принять часть — остаток останется ожидаемым. Приход закрывает дефицит только на складе прихода.</span><span class="spacer"></span><span id="rcTotal"></span></div>
+      <div class="row" style="margin-top:14px"><button class="btn primary">${isNew ? 'Принять приход' : 'Сохранить'}</button></div></form></div>`,
+  () => { if (poId && isNew) rcPo(poId, true); else { if (poId) rcPo(poId, false); else rcRender(); if (!ED.lines.length) { ED.lines.push({ product_id: '', qty: '', price: '' }); rcRender(); } } });
+});
+async function rcPo(pid, fill) {
+  ED.po = null;
+  if (pid) {
+    const p = await GET('/api/pos/' + pid); ED.po = p;
+    if (fill) {
+      $('#rcSup').value = p.supplier_id; $('#rcWh').value = p.warehouse_id;
+      ED.lines = p.lines.filter((l) => l.remaining > 0).map((l) => ({ product_id: l.product_id, qty: l.remaining, price: l.price }));
+    }
+  }
+  rcRender();
+}
+function rcRender() {
+  const prods = S.meta.products;
+  $('#rcLines').innerHTML = ED.lines.map((l, i) => {
+    const p = prods.find((x) => x.id === +l.product_id);
+    const pl = ED.po ? ED.po.lines.find((x) => x.product_id === +l.product_id) : null;
+    return `<tr><td style="min-width:200px"><select onchange="rcLine(${i},this.value)">${options(prods, l.product_id, { empty: '— выберите —', label: (x) => `${x.name} (${x.code})` })}</select></td>
+      <td class="num">${pl ? qty(pl.remaining) : '—'}</td>
+      <td><input value="${esc(l.qty)}" inputmode="decimal" oninput="ED.lines[${i}].qty=this.value;rcTotal()"></td><td>${p ? esc(p.unit) : ''}</td>
+      <td><input value="${esc(l.price)}" inputmode="decimal" oninput="ED.lines[${i}].price=this.value;rcTotal()">${p && num(l.price) && Math.abs(num(l.price) - p.purchase_price) > 0.001 ? `<div class="small muted">закуп ${money(p.purchase_price)}</div>` : ''}</td>
+      <td class="num" id="rcs-${i}"></td><td><button type="button" class="btn small danger" onclick="ED.lines.splice(${i},1);rcRender()">✕</button></td></tr>`;
+  }).join('') || '<tr><td colspan="7" class="empty">Добавьте позиции</td></tr>';
+  rcTotal();
+}
+function rcLine(i, pid) {
+  const l = ED.lines[i]; l.product_id = +pid || '';
+  const pl = ED.po ? ED.po.lines.find((x) => x.product_id === +pid) : null; const p = S.meta.products.find((x) => x.id === +pid);
+  l.price = pl ? pl.price : (p ? p.purchase_price : ''); rcRender();
+}
+function rcTotal() {
+  let t = 0; ED.lines.forEach((l, i) => { const s = num(l.qty) * num(l.price); t += s; const el = $(`#rcs-${i}`); if (el) el.textContent = money(s); });
+  $('#rcTotal').innerHTML = `Сумма прихода: <b>${money(t)}</b>`;
+}
+async function rcSave() {
+  const b = formData($('#rcF'));
+  b.lines = ED.lines.filter((l) => l.product_id && num(l.qty) > 0).map((l) => ({ product_id: l.product_id, qty: num(l.qty), price: l.price === '' ? null : num(l.price) }));
+  const r = await run(() => ED.id ? PUT('/api/receipts/' + ED.id, b) : POST('/api/receipts', b), ED.id ? 'Приход сохранён' : 'Приход принят');
+  S.dirty = false; const rid = ED.id || r.id;
+  const auto = (r.auto_reserved || []).length;
+  if (auto) toast(`Приход автоматически зарезервирован под заявки: ${[...new Set(r.auto_reserved.map((x) => x.number))].join(', ')}`);
+  if (r.price_diffs && r.price_diffs.length && canPrice() && confirm(`Цена прихода отличается от закупа в номенклатуре:\n${r.price_diffs.map((d) => `${d.product}: ${money(d.purchase_price)} → ${money(d.price)}`).join('\n')}\n\nОбновить цену закупа в номенклатуре?`)) {
+    const u = await run(() => POST(`/api/receipts/${rid}/update-prices`, {})); toast(`Обновлено цен: ${u.updated}`);
+  }
+  location.hash = '#/receipts/' + rid;
+}
+
+/* ============ Карточка товара ============ */
+const STOCK_METRICS = [
+  ['on_hand', 'В наличии', 'Остаток 1С + движения после загрузки остатков'], ['reserved', 'В резерве', 'Резервы по активным заявкам'],
+  ['shipped', 'Отгружено', 'За период, по складу отгрузки'], ['received', 'Пришло', 'За период, по фактическому складу прихода'],
+  ['moved_in', 'Перемещено (приход)', 'Принятые перемещения за период'], ['moved_out', 'Перемещено (расход)', 'Отправленные перемещения за период'],
+  ['expected_ok', 'Ожидается', 'Заказано − получено, срок не прошёл'], ['delayed', 'Задерживается', 'Заказано − получено, ожидаемая дата прошла'],
+  ['in_transit', 'В пути между складами', 'Перемещения «В пути» на этот склад'], ['available', 'Свободно', 'В наличии − В резерве'],
+  ['demand', 'Потребность без резерва', 'Неотгруженное в заявках без резерва'],
+  ['shortage', 'Не хватает', 'max(0, В резерве + Потребность − В наличии)'], ['shortage_after', 'Не хватает с учётом приходов', 'max(0, −(Свободно − Потребность + Ожидается + Задерживается + В пути))'],
+];
+R('/stock/(\\d+)', async (pid) => {
+  const [f, t] = periodRange(DASH_PERIOD, S.pf, S.pt);
+  const c = await GET(`/api/stock/${pid}?from=${f}&to=${t}`);
+  const cols = [...c.warehouses, { ...c.total, warehouse: 'Итого', warehouse_id: 0 }];
+  const bad = (k, v) => (['shortage', 'shortage_after'].includes(k) && v > 0.0001) || v < -0.0001;
+  const KIND = { shipment: 'Отгрузка', receipt: 'Приход', transfer_in: 'Перемещение (приход)', transfer_out: 'Перемещение (расход)' };
+  mount(`<div class="row"><h1>${esc(c.product.name)} <span class="muted small">${esc(c.product.code)}</span></h1><span class="spacer"></span><a class="btn" href="#/stock">← Остатки</a></div>
+    ${periodPicker()}
+    <div class="card tbl-wrap"><table><thead><tr><th>Показатель</th>${cols.map((w) => `<th class="num">${esc(w.warehouse)}</th>`).join('')}</tr></thead><tbody>
+      ${STOCK_METRICS.map(([k, l, hint]) => `<tr><td title="${esc(hint)}">${l}</td>${cols.map((w) => `<td class="num ${bad(k, w[k]) ? 'neg' : ''} ${w.warehouse_id === 0 ? 'b' : ''}">${qty(w[k])}</td>`).join('')}</tr>`).join('')}
+    </tbody></table>
+    <div class="muted small" style="margin-top:8px">Единица: ${esc(c.product.unit)} · мин. остаток ${qty(c.product.min_stock)} · к дозаказу ${qty(c.total.reorder)}.
+      Последняя загрузка остатков 1С: ${Object.entries(c.snap_at).map(([w, a]) => `${esc(w)} — ${fmtD(a)}`).join(', ') || 'не выполнялась'}. Документы позже загрузки учитываются в «В наличии».</div></div>
+    <h2>Резервы и потребность по заявкам</h2>${table('pres', [
+      { k: 'warehouse', t: 'Склад' }, { k: 'number', t: 'Заявка', f: (r) => `<a href="#/orders/${r.order_id}">${esc(r.number)}</a>` },
+      { k: 'customer', t: 'Заказчик' }, { k: 'contractor', t: 'Подрядчик' }, { k: 'curator', t: 'Куратор' },
+      { k: 'desired_date', t: 'Дата отгрузки', f: (r) => fmtD(r.desired_date) },
+      { k: 'reserved', t: 'Резерв', num: true, sum: true }, { k: 'unreserved', t: 'Без резерва', num: true, sum: true, f: (r) => r.unreserved > 0 ? `<b class="neg">${qty(r.unreserved)}</b>` : '—' }],
+      c.reserves, { noSearch: true, empty: 'Нет активных заявок по позиции', file: 'rezervy_' + c.product.code })}
+    <h2>Движения за период</h2>${table('pmov', [
+      { k: 'date', t: 'Дата', f: (m) => fmtD(m.date) }, { k: 'kind', t: 'Операция', f: (m) => KIND[m.kind] },
+      { k: 'doc', t: 'Документ', f: (m) => `<a href="${m.link}">${esc(m.doc)}</a>` }, { k: 'warehouse', t: 'Склад' },
+      { k: 'qty', t: 'Количество', num: true, f: (m) => `<span class="${m.qty < 0 ? 'neg' : ''}">${m.qty > 0 ? '+' : ''}${qty(m.qty)}</span>` },
+      { k: 'counted', t: 'В остатке', f: (m) => m.counted ? 'учтено приложением' : '<span class="muted">в остатке 1С</span>' }],
+      c.moves, { noSearch: true, empty: 'Движений за период нет', file: 'dvizheniya_' + c.product.code })}`);
+});
+
+/* ============ Перемещения ============ */
+const TR_PILL = { transit: 'orange', received: 'green', cancelled: '' };
+let TR_FILTER = 'transit';
+R('/transfers', async () => {
+  const all = await GET('/api/transfers');
+  const f = { transit: (t) => t.status === 'transit', nottn: (t) => t.ttn_missing && t.status !== 'cancelled', all: () => true };
+  mount(`<div class="row"><h1>Перемещения между складами</h1><span class="spacer"></span><a class="btn primary" href="#/transfers/new">+ Новое перемещение</a></div>
+    <div class="tabs">${[['transit', 'В пути'], ['nottn', 'Без ТТН'], ['all', 'Все']].map(([k, t]) => `<button class="btn ${TR_FILTER === k ? 'on' : ''}" onclick="TR_FILTER='${k}';router()">${t}</button>`).join('')}</div>
+    ${table('trs', [
+      { k: 'number', t: '№', f: (t) => `<a href="#/transfers/${t.id}">${esc(t.number)}</a>` }, { k: 'date', t: 'Отправлено', f: (t) => fmtD(t.date) },
+      { k: 'from_name', t: 'Откуда' }, { k: 'to_name', t: 'Куда' },
+      { k: 'status', t: 'Статус', v: (t) => t.status_label, f: (t) => pill(t.status_label, TR_PILL[t.status]) + (t.status === 'transit' && t.days_in_transit > 7 ? ` <span class="neg small">${t.days_in_transit} дн.</span>` : '') },
+      { k: 'received_date', t: 'Принято', f: (t) => fmtD(t.received_date) }, { k: 'total_qty', t: 'Кол-во', num: true },
+      { k: 'delivery_cost', t: 'Доставка', num: true, sum: true, money: true, f: (t) => t.delivery_cost ? money(t.delivery_cost) : '—' },
+      { k: 'ttn_no', t: 'ТТН', f: (t) => t.ttn_missing ? '<span class="neg small">нет</span>' : `${esc(t.ttn_no)} от ${fmtD(t.ttn_date)}` },
+      { k: 'order_number', t: 'Заявка', f: (t) => t.order_id ? `<a href="#/orders/${t.order_id}">${esc(t.order_number)}</a>` : '—' }, { k: 'comment', t: 'Комментарий' }],
+      all.filter(f[TR_FILTER]), { href: (t) => `#/transfers/${t.id}`, file: 'peremescheniya', rowCls: (t) => t.status === 'transit' && t.days_in_transit > 7 ? 'orange' : '', empty: 'Перемещений нет' })}
+    <div class="card small muted">При создании товар списывается со склада-отправителя и виден на складе-получателе как «В пути» (входит в прогноз). После приёмки товар в наличии на складе-получателе и автоматически резервируется под заявки этого склада. Стоимость доставки попадает в «Расходы».</div>`);
+});
+R('/transfers/(new|\\d+)', async (id) => {
+  const isNew = id === 'new';
+  const t = isNew ? { date: today(), status: 'transit', lines: [], from_wh: S.meta.warehouses[0]?.id, to_wh: S.meta.warehouses[1]?.id, history: [] } : await GET('/api/transfers/' + id);
+  const orders = await GET('/api/orders');
+  ED = { kind: 'tr', id: isNew ? null : t.id, status: t.status, lines: t.lines.map((l) => ({ ...l })) };
+  const lock = t.status !== 'transit' ? 'disabled' : '';
+  mount(`<div class="editor"><div class="row"><h1>${isNew ? 'Новое перемещение' : 'Перемещение ' + esc(t.number)}</h1>${isNew ? '' : pill(t.status_label, TR_PILL[t.status])}
+      <span class="spacer"></span><a class="btn" href="#/transfers">← К списку</a></div>
+    <form id="trF" class="card" onsubmit="event.preventDefault();trSave()"><div class="form-grid">
+      <label>Номер<input name="number" value="${esc(t.number || '')}" placeholder="автоматически (${esc(S.meta.settings.transfer_prefix)}0001)" ${isNew ? '' : 'disabled'}></label>
+      <label>Дата отправки<input type="date" name="date" value="${esc(t.date)}" required ${lock}></label>
+      <label>Склад-отправитель<select name="from_wh" ${lock} onchange="ED.from=this.value">${options(S.meta.warehouses, t.from_wh)}</select></label>
+      <label>Склад-получатель<select name="to_wh" ${lock}>${options(S.meta.warehouses, t.to_wh)}</select></label>
+      <label>Стоимость доставки, ₸<input name="delivery_cost" inputmode="decimal" value="${esc(t.delivery_cost || '')}"></label>
+      ${pairInputs('ttn', 'ТТН', t)}
+      <label class="wide">Заявка (к ней отнесётся стоимость доставки)<select name="order_id">${options(orders.filter((o) => o.active || o.id === t.order_id), t.order_id, { empty: '— общие расходы —', label: (o) => `${o.number} · ${o.customer}` })}</select></label>
+      <label class="wide">Комментарий<input name="comment" value="${esc(t.comment || '')}"></label></div>
+      <h3>Позиции</h3><div class="tbl-wrap"><table><thead><tr><th>Позиция</th><th>Отправлено</th><th></th>${t.status === 'received' ? '<th class="num">Принято</th>' : ''}${t.status === 'transit' && !isNew ? '<th class="num">В наличии у отправителя</th>' : ''}<th></th></tr></thead><tbody id="trLines"></tbody></table></div>
+      ${t.status === 'transit' ? '<div class="row" style="margin-top:10px"><button type="button" class="btn" onclick="ED.lines.push({product_id:\'\',qty:\'\'});trRender()">+ Строка</button></div>' : ''}
+      <div class="row" style="margin-top:14px">${t.status !== 'cancelled' ? `<button class="btn primary">${isNew ? 'Отправить' : 'Сохранить'}</button>` : ''}
+        ${t.status === 'transit' && !isNew ? `<button type="button" class="btn primary" onclick="trReceive()">Принять</button><button type="button" class="btn danger" onclick="trCancel()">Отменить</button>` : ''}
+        <span class="muted small">${t.status === 'received' ? `Принято ${fmtD(t.received_date)}. После приёмки можно менять только стоимость доставки, ТТН, заявку и комментарий.` : 'Номер и дата ТТН заполняются вместе.'}</span></div></form>
+    ${historyBlock(t.history)}</div>`, () => { trRender(); if (isNew) { ED.lines.push({ product_id: '', qty: '' }); trRender(); } });
+});
+function trRender() {
+  const prods = S.meta.products; const ro = ED.status !== 'transit';
+  $('#trLines').innerHTML = ED.lines.map((l, i) => {
+    const p = prods.find((x) => x.id === +l.product_id);
+    return `<tr><td style="min-width:200px">${ro ? esc(p?.name || '') : `<select onchange="ED.lines[${i}].product_id=+this.value;trRender()">${options(prods, l.product_id, { empty: '— выберите —', label: (x) => `${x.name} (${x.code})` })}</select>`}</td>
+      <td>${ro ? qty(l.qty) : `<input value="${esc(l.qty)}" inputmode="decimal" oninput="ED.lines[${i}].qty=this.value">`}</td><td>${p ? esc(p.unit) : ''}</td>
+      ${ED.status === 'received' ? `<td class="num">${qty(l.qty_received)}</td>` : ''}
+      ${ED.status === 'transit' && ED.id && l.available !== undefined ? `<td class="num">${qty(l.available)}</td>` : ''}
+      <td>${ro ? '' : `<button type="button" class="btn small danger" onclick="ED.lines.splice(${i},1);trRender()">✕</button>`}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="empty">Добавьте позиции</td></tr>';
+}
+async function trSave() {
+  const b = formData($('#trF'));
+  if (ED.status === 'transit') b.lines = ED.lines.filter((l) => l.product_id && num(l.qty) > 0).map((l) => ({ product_id: l.product_id, qty: num(l.qty) }));
+  const r = await run(() => ED.id ? PUT('/api/transfers/' + ED.id, b) : POST('/api/transfers', b), ED.id ? 'Перемещение сохранено' : 'Перемещение создано — товар в пути');
+  S.dirty = false;
+  if (r.warnings && r.warnings.length) setTimeout(() => toast(r.warnings.join(' · '), true), 400);
+  if (!ED.id) location.hash = '#/transfers/' + r.id; else router();
+}
+function trReceive() {
+  openModal(`<h2>Принять перемещение</h2><form id="trR" onsubmit="event.preventDefault();trReceiveSave()">
+    <label>Дата приёмки<input type="date" name="date" value="${today()}" required></label>
+    <table style="margin-top:10px"><thead><tr><th>Позиция</th><th class="num">Отправлено</th><th>Принято</th></tr></thead><tbody>
+    ${ED.lines.map((l) => `<tr><td>${esc(S.meta.products.find((x) => x.id === +l.product_id)?.name || '')}</td><td class="num">${qty(l.qty)}</td><td><input name="l${l.id}" value="${esc(l.qty)}" inputmode="decimal"></td></tr>`).join('')}</tbody></table>
+    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Принять</button></div></form>`);
+}
+async function trReceiveSave() {
+  const f = formData($('#trR')); const lines = {};
+  for (const l of ED.lines) lines[l.id] = num(f['l' + l.id]);
+  const r = await run(() => POST(`/api/transfers/${ED.id}/receive`, { date: f.date, lines }), 'Перемещение принято');
+  if ((r.auto_reserved || []).length) setTimeout(() => toast(`Автоматически зарезервировано под заявки: ${[...new Set(r.auto_reserved.map((x) => x.number))].join(', ')}`), 400);
+  router();
+}
+async function trCancel() { if (!confirm('Отменить перемещение? Товар вернётся на склад-отправитель.')) return; await run(() => POST(`/api/transfers/${ED.id}/cancel`, {}), 'Перемещение отменено'); router(); }
+
+/* ============ Дополнительные расходы ============ */
+function expCols(withActions = true) {
+  return [
+    { k: 'date', t: 'Дата', f: (e) => fmtD(e.date) }, { k: 'type_label', t: 'Тип' },
+    { k: 'amount', t: 'Сумма', num: true, sum: true, money: true, f: (e) => money(e.amount) },
+    { k: 'warehouse', t: 'Склад', f: (e) => esc(e.warehouse || '—') },
+    { k: 'order_number', t: 'Заявка', f: (e) => e.order_id ? `<a href="#/orders/${e.order_id}">${esc(e.order_number)}</a>` : '<span class="muted">общие</span>' },
+    { k: 'doc_no', t: 'Документ', f: (e) => e.doc_no ? `${esc(e.doc_no)}${e.doc_date ? ' от ' + fmtD(e.doc_date) : ''}` : '—' },
+    { k: 'comment', t: 'Комментарий' },
+    { k: 'source', t: '', f: (e) => e.source === 'transfer' ? `<a class="small" href="#/transfers/${e.transfer_id}">из перемещения</a>`
+      : (withActions ? `<button class="btn small" onclick="expEdit(${e.id})">Изменить</button> <button class="btn small danger" onclick="expDel(${e.id})">✕</button>` : '') },
+  ];
+}
+R('/expenses', async () => {
+  const [f, t] = periodRange(DASH_PERIOD, S.pf, S.pt);
+  const d = await GET(`/api/expenses?from=${f}&to=${t}`);
+  S.expenses = d.items;
+  mount(`<div class="row"><h1>Дополнительные расходы</h1><span class="spacer"></span><button class="btn primary" onclick="expForm()">+ Расход</button></div>${periodPicker()}
+    <div class="kpis">
+      <div class="kpi"><div class="t">Расходы за период</div><div class="v">${money0(d.summary.total)}</div>
+        <div class="s">по заявкам ${money0(d.summary.linked)} · общие ${money0(d.summary.general)}</div></div>
+      <div class="kpi"><div class="t">По типам</div>${d.summary.by_type.map((x) => `<div class="s">${esc(x.label)}: <b>${money0(x.amount)}</b></div>`).join('') || '<div class="s muted">нет</div>'}</div>
+      <div class="kpi"><div class="t">Прибыль</div><div class="s">до расходов (по закупу): <b>${money0(d.profit_calc)}</b></div>
+        <div class="v ${d.profit_after < 0 ? 'neg' : ''}">${money0(d.profit_after)}</div><div class="s">после расходов</div></div></div>
+    ${table('exps', expCols(), d.items, { file: 'raskhody', empty: 'Расходов за период нет' })}
+    <div class="card small muted">Расходы сверх закупочной цены. «Доставка при перемещении» попадает сюда автоматически из перемещений; остальные типы вносятся вручную. Расход, привязанный к заявке, уменьшает её плановую прибыль.</div>`);
+});
+async function expForm(id, pre) {
+  const e = id ? S.expenses.find((x) => x.id === id) : { date: today(), type: 'delivery_contractor', ...(pre || {}) };
+  const orders = await GET('/api/orders');
+  openModal(`<h2>${id ? 'Расход' : 'Новый расход'}</h2><form id="expF" onsubmit="event.preventDefault();expSave(${id || 'null'})"><div class="form-grid">
+    <label>Дата<input type="date" name="date" value="${esc(e.date)}" required></label>
+    <label>Тип<select name="type">${S.meta.expense_manual.map((k) => `<option value="${k}" ${e.type === k ? 'selected' : ''}>${esc(S.meta.expense_types[k])}</option>`).join('')}</select></label>
+    <label>Сумма, ₸<input name="amount" inputmode="decimal" value="${esc(e.amount || '')}" required></label>
+    <label>Склад<select name="warehouse_id">${options(S.meta.warehouses, e.warehouse_id, { empty: '—' })}</select></label>
+    <label class="wide">Заявка<select name="order_id">${options(orders, e.order_id, { empty: '— общие расходы периода —', label: (o) => `${o.number} · ${o.customer}` })}</select></label>
+    <label>Документ-основание №<input name="doc_no" value="${esc(e.doc_no || '')}"></label><label>Дата документа<input type="date" name="doc_date" value="${esc(e.doc_date || '')}"></label>
+    <label class="wide">Комментарий (для «Прочих» обязателен)<input name="comment" value="${esc(e.comment || '')}"></label></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
+}
+function expEdit(id) { if (!S.expenses) return; expForm(id); }
+async function expSave(id) { const b = formData($('#expF')); b.amount = num(b.amount); await run(() => id ? PUT('/api/expenses/' + id, b) : POST('/api/expenses', b), 'Расход сохранён'); closeModal(); router(); }
+async function expDel(id) { if (!confirm('Удалить расход?')) return; await run(() => DEL('/api/expenses/' + id), 'Удалено'); router(); }
 
 start();

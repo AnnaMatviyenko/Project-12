@@ -14,7 +14,8 @@ from collections import OrderedDict, defaultdict
 from datetime import date, datetime, timedelta
 from xml.etree import ElementTree as ET
 
-from db import get_settings, row, rows, set_setting
+import logic
+from db import get_settings, now_ts, row, rows, set_setting
 
 # поле: (подпись, обязательное, синонимы заголовков по умолчанию)
 FIELDS = {
@@ -36,6 +37,15 @@ FIELDS = {
         ("amount", ("Сумма", False, ["сумма", "сумма с ндс", "сумма продажи"])),
         ("cost", ("Себестоимость (сумма)", False, ["себестоимость"])),
         ("key", ("Ключ заявки (заказ / комментарий)", False, ["заявка", "заказ покупателя", "заказ", "комментарий", "основание"])),
+        # даты документов стоят раньше номеров, иначе «Дата ТТН» сопоставится с номером ТТН
+        ("proxy_date", ("Дата доверенности", False, ["дата доверенности"])),
+        ("ttn_date", ("Дата ТТН", False, ["дата ттн"])),
+        ("invoice_date", ("Дата накладной", False, ["дата накладной"])),
+        ("esf_date", ("Дата ЭСФ", False, ["дата эсф"])),
+        ("proxy_no", ("Доверенность №", False, ["доверенность №", "номер доверенности", "доверенность"])),
+        ("ttn_no", ("ТТН №", False, ["ттн №", "номер ттн", "ттн"])),
+        ("invoice_no", ("Накладная №", False, ["накладная №", "номер накладной", "накладная"])),
+        ("esf_no", ("ЭСФ №", False, ["эсф №", "номер эсф", "эсф"])),
     ]),
     "receipts": OrderedDict([
         ("date", ("Дата", True, ["дата", "дата документа"])),
@@ -70,6 +80,8 @@ FIELDS = {
         ("number", ("Номер заявки", True, ["номер заявки", "номер", "заявка", "№"])),
         ("date", ("Дата заявки", True, ["дата заявки", "дата"])),
         ("customer", ("Заказчик", True, ["заказчик", "контрагент", "клиент", "покупатель"])),
+        ("contractor", ("Подрядчик", False, ["подрядчик", "получатель"])),
+        ("curator", ("Куратор", False, ["куратор", "куратор (фамилия)"])),
         ("warehouse", ("Склад", True, ["склад"])),
         ("desired_date", ("Желаемая дата отгрузки", False, ["желаемая дата отгрузки", "дата отгрузки", "срок отгрузки"])),
         ("code", ("Код / артикул", True, ["код", "артикул"])),
@@ -83,9 +95,10 @@ KIND_LABELS = {"stock": "Остатки товаров", "sales": "Реализ�
                "payments": "Оплаты", "products": "Номенклатура и цены (из Excel)",
                "orders": "Открытые заявки (из Google-таблицы)"}
 DOC_KINDS = ("sales", "receipts")
+SHIP_DOC_FIELDS = ["proxy_no", "proxy_date", "ttn_no", "ttn_date", "invoice_no", "invoice_date", "esf_no", "esf_date"]
 CARRY = {"stock": ["warehouse"], "sales": ["date", "doc_no", "counterparty", "warehouse", "key"],
          "receipts": ["date", "doc_no", "counterparty", "warehouse", "key"],
-         "orders": ["number", "date", "customer", "warehouse", "desired_date", "comment"]}
+         "orders": ["number", "date", "customer", "contractor", "curator", "warehouse", "desired_date", "comment"]}
 
 _PENDING = {}
 
@@ -297,7 +310,7 @@ def extract(table, kind, template):
             v = get(f)
             if f in ("qty", "price", "amount", "cost", "purchase_price", "markup", "min_stock", "sale_price"):
                 rec[f] = to_num(v)
-            elif f in ("date", "desired_date"):
+            elif f in ("date", "desired_date") or f.endswith("_date"):
                 rec[f] = to_date(v)
             elif f == "direction":
                 rec[f] = to_direction(v)
@@ -381,9 +394,9 @@ def _unmatched(kind, recs, res):
                     out["product"][ext] = r.get("name", "")
         if "warehouse" in r and r.get("warehouse") and not res.warehouse(r["warehouse"]):
             out["warehouse"][r["warehouse"]] = ""
-        cpf = "customer" if kind == "orders" else "counterparty"
-        if r.get(cpf) and not res.counterparty(r[cpf]):
-            out["counterparty"][r[cpf]] = ""
+        for cpf in (("customer", "contractor") if kind == "orders" else ("counterparty",)):
+            if r.get(cpf) and not res.counterparty(r[cpf]):
+                out["counterparty"][r[cpf]] = ""
     return {k: [{"ext": e, "name": n} for e, n in v.items()] for k, v in out.items()}
 
 
@@ -421,9 +434,12 @@ def preview(con, kind, filename, data, token=None):
     if kind in DOC_KINDS:
         table = "shipments" if kind == "sales" else "receipts"
         docs = _group_docs(recs)
-        new = upd = unlinked = 0
+        new = upd = unlinked = manual = 0
         for (no, dt), lines in docs.items():
             ex = row(con, f"SELECT * FROM {table} WHERE doc_no=? AND doc_date=?", (no, dt))
+            if ex and ex.get("source") == "manual":
+                manual += 1          # внесён вручную в приложении — импорт его не перезаписывает
+                continue
             if ex:
                 upd += 1
             else:
@@ -432,7 +448,7 @@ def preview(con, kind, filename, data, token=None):
             link = res.order(key) if kind == "sales" else res.po(key)
             if not link and not (ex and ex.get("order_id" if kind == "sales" else "po_id")):
                 unlinked += 1
-        result.update(docs=len(docs), new=new, updated=upd, unlinked=unlinked)
+        result.update(docs=len(docs), new=new, updated=upd, unlinked=unlinked, exists_manual=manual)
     elif kind == "stock":
         whs = {r["warehouse"] for r in recs if r.get("warehouse")}
         result.update(new=len(recs), updated=0, warehouses=sorted(whs))
@@ -491,10 +507,17 @@ def apply(con, token, user_id, now=None, update_prices=False):
             con.execute("DELETE FROM stock WHERE warehouse_id=?", (w,))
         for (w, pr), q in agg.items():
             con.execute("INSERT INTO stock(warehouse_id, product_id, qty) VALUES(?,?,?)", (w, pr, q))
+        snap_at = now_ts()
+        for w in whs:
+            con.execute("INSERT INTO stock_snap(warehouse_id, at) VALUES(?,?) ON CONFLICT(warehouse_id) DO UPDATE SET at=excluded.at",
+                        (w, snap_at))
         stats["applied"] = len(agg)
         stats["warehouses"] = len(whs)
+        stats["auto_reserved"] = len(logic.auto_cover(con, user_id, whs))
     elif kind in DOC_KINDS:
-        _apply_docs(con, kind, recs, res, now, stats)
+        whs = _apply_docs(con, kind, recs, res, now, stats)
+        if kind == "receipts" and whs:
+            stats["auto_reserved"] = len(logic.auto_cover(con, user_id, whs))
     elif kind == "payments":
         for r in recs:
             cp = res.counterparty(r.get("counterparty"))
@@ -564,6 +587,7 @@ def _apply_docs(con, kind, recs, res, now, stats):
     head, lines_t, fk, link_col, key_col = (
         ("shipments", "shipment_lines", "shipment_id", "order_id", "order_key") if kind == "sales"
         else ("receipts", "receipt_lines", "receipt_id", "po_id", "po_key"))
+    touched = set()
     for (no, dt), lines in _group_docs(recs).items():
         first = lines[0]
         cp, wh = res.counterparty(first.get("counterparty")), res.warehouse(first.get("warehouse"))
@@ -573,6 +597,10 @@ def _apply_docs(con, kind, recs, res, now, stats):
         key = first.get("key") or ""
         link = res.order(key) if kind == "sales" else res.po(key)
         ex = row(con, f"SELECT * FROM {head} WHERE doc_no=? AND doc_date=?", (no, dt))
+        if ex and ex.get("source") == "manual":
+            stats["exists_manual"] += 1          # внесён вручную — не перезаписываем
+            continue
+        touched.add(wh)
         if ex:
             link = link or ex[link_col]          # ручная привязка сохраняется
             con.execute(f"UPDATE {head} SET counterparty_id=?, warehouse_id=?, {link_col}=?, {key_col}=?, imported_at=? WHERE id=?",
@@ -587,6 +615,11 @@ def _apply_docs(con, kind, recs, res, now, stats):
             stats["new"] += 1
         if not link:
             stats["unlinked"] += 1
+        if kind == "sales":
+            # колонки документов: пустые значения в файле не затирают введённые вручную
+            docs = {f: first.get(f) for f in SHIP_DOC_FIELDS if first.get(f)}
+            if docs:
+                con.execute(f"UPDATE shipments SET {', '.join(f + '=?' for f in docs)} WHERE id=?", (*docs.values(), doc_id))
         for l in lines:
             pr = res.product(l.get("code"), l.get("name"))
             if not pr or not l.get("qty"):
@@ -605,6 +638,7 @@ def _apply_docs(con, kind, recs, res, now, stats):
             else:
                 con.execute("INSERT INTO receipt_lines(receipt_id, product_id, qty, price, amount) VALUES(?,?,?,?,?)",
                             (doc_id, pr, q, price or 0, amount or 0))
+    return touched
 
 
 def _apply_orders(con, recs, res, user_id, now, stats):
@@ -623,9 +657,11 @@ def _apply_orders(con, recs, res, user_id, now, stats):
             continue
         has_price = any(l.get("sale_price") for l in lines)
         status = "calc" if has_price else "new"
-        cur = con.execute("INSERT INTO orders(number, date, customer_id, warehouse_id, desired_date, manager_id, comment, status, status_changed_at, created_at)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                          (num, f["date"], cp, wh, f.get("desired_date"), user_id, f.get("comment") or "", status, now, now))
+        contractor = res.counterparty(f.get("contractor")) if f.get("contractor") else None
+        cur = con.execute("INSERT INTO orders(number, date, customer_id, contractor_id, curator, warehouse_id, desired_date, manager_id, comment, status, status_changed_at, created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (num, f["date"], cp, contractor or cp, f.get("curator") or "", wh, f.get("desired_date"), user_id,
+                           f.get("comment") or "", status, now, now))
         oid = cur.lastrowid
         for i, l in enumerate(lines):
             pid = res.product(l.get("code"))

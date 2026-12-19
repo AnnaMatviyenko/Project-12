@@ -23,7 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import db  # noqa: E402
 import importer  # noqa: E402
 import logic  # noqa: E402
-from db import row, rows  # noqa: E402
+import xlsx_writer  # noqa: E402
+from db import now_ts, row, rows  # noqa: E402
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 LOCK = threading.RLock()
@@ -58,10 +59,18 @@ def require_role(user, *roles):
         raise ApiError("Недостаточно прав для этого действия", 403)
 
 
-def next_number(con, table, prefix):
-    nums = [r[0] for r in con.execute(f"SELECT number FROM {table}")]
+class Binary:
+    """Двоичный ответ (например, файл xlsx) вместо JSON."""
+    def __init__(self, data, ctype, filename):
+        self.data, self.ctype, self.filename = data, ctype, filename
+
+
+def next_number(con, table, prefix, col="number", only_prefix=False):
+    nums = [r[0] for r in con.execute(f"SELECT {col} FROM {table}")]
     mx = 0
     for n in nums:
+        if only_prefix and not (n or "").startswith(prefix):
+            continue
         m = re.search(r"(\d+)\s*$", n or "")
         if m:
             mx = max(mx, int(m.group(1)))
@@ -139,6 +148,8 @@ def api_meta(con, user, body, q, h):
         user=user,
         order_statuses=logic.ORDER_STATUSES, order_manual=logic.ORDER_MANUAL,
         po_statuses=logic.PO_STATUSES, po_manual=logic.PO_MANUAL, spec_statuses=logic.SPEC_STATUSES,
+        transfer_statuses=logic.TRANSFER_STATUSES, expense_types=logic.EXPENSE_TYPES,
+        expense_manual=logic.EXPENSE_MANUAL, shipment_docs=dict(logic.SHIPMENT_DOCS),
         warehouses=rows(con, "SELECT * FROM warehouses ORDER BY name"),
         products=rows(con, "SELECT * FROM products ORDER BY name"),
         counterparties=rows(con, "SELECT * FROM counterparties ORDER BY name"),
@@ -210,7 +221,7 @@ def api_product_update(con, user, body, q, h, pid):
 
 @route("DELETE", r"/api/products/(\d+)")
 def api_product_delete(con, user, body, q, h, pid):
-    for t in ("order_lines", "po_lines", "shipment_lines", "receipt_lines"):
+    for t in ("order_lines", "po_lines", "shipment_lines", "receipt_lines", "transfer_lines"):
         need(not row(con, f"SELECT 1 FROM {t} WHERE product_id=? LIMIT 1", (pid,)), "Позиция используется в документах — удалить нельзя")
     con.execute("DELETE FROM stock WHERE product_id=?", (pid,))
     con.execute("DELETE FROM products WHERE id=?", (pid,))
@@ -252,7 +263,7 @@ def api_cp_update(con, user, body, q, h, cid):
 
 @route("DELETE", r"/api/counterparties/(\d+)")
 def api_cp_delete(con, user, body, q, h, cid):
-    for t, c in (("orders", "customer_id"), ("purchase_orders", "supplier_id"), ("shipments", "counterparty_id"),
+    for t, c in (("orders", "customer_id"), ("orders", "contractor_id"), ("purchase_orders", "supplier_id"), ("shipments", "counterparty_id"),
                  ("receipts", "counterparty_id"), ("payments", "counterparty_id"), ("specs", "counterparty_id")):
         need(not row(con, f"SELECT 1 FROM {t} WHERE {c}=? LIMIT 1", (cid,)), "Контрагент используется в документах — удалить нельзя")
     con.execute("DELETE FROM counterparties WHERE id=?", (cid,))
@@ -298,6 +309,7 @@ def api_specs(con, user, body, q, h):
         x["sign_overdue"] = (sp["status"] not in ("signed", "not_required", "annulled") and bool(sp["sign_deadline"])
                              and logic.d(sp["sign_deadline"]) < s.today)
         x["expired"] = bool(sp["valid_until"]) and logic.d(sp["valid_until"]) < s.today
+        x["status_label"] = logic.SPEC_STATUSES[sp["status"]]
         out.append(x)
     return out
 
@@ -324,17 +336,23 @@ def _spec_vals(body):
     need(body.get("counterparty_id"), "Укажите контрагента")
     need((body.get("number") or "").strip(), "Укажите номер")
     need(body.get("status", "draft") in logic.SPEC_STATUSES, "Неверный статус")
-    return dict(kind=body["kind"], counterparty_id=int(body["counterparty_id"]), number=body["number"].strip(),
-                date=body.get("date") or None, valid_until=body.get("valid_until") or None,
-                sign_deadline=body.get("sign_deadline") or None, status=body.get("status") or "draft",
-                comment=body.get("comment") or "")
+    v = dict(kind=body["kind"], counterparty_id=int(body["counterparty_id"]), number=body["number"].strip(),
+             date=body.get("date") or None, valid_until=body.get("valid_until") or None,
+             sign_deadline=body.get("sign_deadline") or None, status=body.get("status") or "draft",
+             comment=body.get("comment") or "", signed_date=body.get("signed_date") or None,
+             original_date=body.get("original_date") or None)
+    if v["status"] == "signed" and not v["signed_date"]:
+        v["signed_date"] = logic.get_today().isoformat()      # ставится автоматически при «Подписана»
+    if v["original_date"] and v["signed_date"]:
+        need(v["original_date"] >= v["signed_date"], "Дата получения оригинала не может быть раньше даты подписания")
+    return v
 
 
 @route("POST", "/api/specs")
 def api_spec_create(con, user, body, q, h):
     v = _spec_vals(body)
-    cur = con.execute("INSERT INTO specs(kind, counterparty_id, number, date, valid_until, sign_deadline, status, comment)"
-                      " VALUES(:kind,:counterparty_id,:number,:date,:valid_until,:sign_deadline,:status,:comment)", v)
+    cur = con.execute("INSERT INTO specs(kind, counterparty_id, number, date, valid_until, sign_deadline, status, comment, signed_date, original_date)"
+                      " VALUES(:kind,:counterparty_id,:number,:date,:valid_until,:sign_deadline,:status,:comment,:signed_date,:original_date)", v)
     log_history(con, user, "spec", cur.lastrowid, "status", "", logic.SPEC_STATUSES[v["status"]])
     con.commit()
     return {"id": cur.lastrowid}
@@ -344,10 +362,15 @@ def api_spec_create(con, user, body, q, h):
 def api_spec_update(con, user, body, q, h, sid):
     old = row(con, "SELECT * FROM specs WHERE id=?", (sid,))
     need(old, "Спецификация не найдена")
+    if old["status"] == "signed" and body.get("status") == "signed" and not body.get("signed_date"):
+        body = dict(body, signed_date=old["signed_date"])
     v = _spec_vals(body)
     log_history(con, user, "spec", sid, "status", logic.SPEC_STATUSES[old["status"]], logic.SPEC_STATUSES[v["status"]])
+    log_history(con, user, "spec", sid, "signed_date", old["signed_date"], v["signed_date"])
+    log_history(con, user, "spec", sid, "original_date", old["original_date"], v["original_date"])
     con.execute("UPDATE specs SET kind=:kind, counterparty_id=:counterparty_id, number=:number, date=:date, valid_until=:valid_until,"
-                " sign_deadline=:sign_deadline, status=:status, comment=:comment WHERE id=:id", dict(v, id=sid))
+                " sign_deadline=:sign_deadline, status=:status, comment=:comment, signed_date=:signed_date,"
+                " original_date=:original_date WHERE id=:id", dict(v, id=sid))
     con.commit()
     return {"ok": True}
 
@@ -356,6 +379,9 @@ def api_spec_update(con, user, body, q, h, sid):
 def _order_out(s, o, full=False):
     x = {k: v for k, v in o.items() if k != "lines" or full}
     x["customer"] = s.cps.get(o["customer_id"], {}).get("name")
+    x["contractor_id"] = o["contractor_eff"]
+    x["contractor"] = s.cps.get(o["contractor_eff"], {}).get("name")
+    x["curator"] = o.get("curator") or ""
     x["warehouse"] = s.warehouses.get(o["warehouse_id"], {}).get("name")
     x["manager"] = s.users.get(o["manager_id"], {}).get("name")
     sp = s.specs.get(o["spec_id"])
@@ -374,6 +400,7 @@ def _order_out(s, o, full=False):
         x["shipments"] = [_shipment_out(s, s.shipments[i]) for i in o["shipment_ids"]]
         x["payments"] = [dict(p, counterparty=x["customer"]) for p in s.payments
                          if p["target_type"] == "order" and p["target_id"] == o["id"]]
+        x["expenses"] = [_expense_out(s, e) for e in s.expenses if e["order_id"] == o["id"]]
     return x
 
 
@@ -434,7 +461,9 @@ def _order_header(body):
     need(body.get("customer_id"), "Укажите заказчика")
     need(body.get("warehouse_id"), "Укажите склад")
     need(body.get("date"), "Укажите дату")
+    need((body.get("curator") or "").strip(), "Укажите фамилию куратора")
     return dict(date=body["date"], customer_id=int(body["customer_id"]), warehouse_id=int(body["warehouse_id"]),
+                contractor_id=int(body.get("contractor_id") or body["customer_id"]), curator=body["curator"].strip(),
                 desired_date=body.get("desired_date") or None, spec_id=int(body["spec_id"]) if body.get("spec_id") else None,
                 comment=body.get("comment") or "", manager_id=int(body["manager_id"]) if body.get("manager_id") else None)
 
@@ -461,10 +490,11 @@ def api_order_create(con, user, body, q, h):
     need(not row(con, "SELECT 1 FROM orders WHERE number=?", (number,)), "Заявка с таким номером уже есть")
     v.update(number=number, status="new", status_changed_at=now(), created_at=now())
     v["manager_id"] = v["manager_id"] or user["id"]
-    cur = con.execute("INSERT INTO orders(number, date, customer_id, warehouse_id, desired_date, spec_id, comment, manager_id, status, status_changed_at, created_at)"
-                      " VALUES(:number,:date,:customer_id,:warehouse_id,:desired_date,:spec_id,:comment,:manager_id,:status,:status_changed_at,:created_at)", v)
+    cur = con.execute("INSERT INTO orders(number, date, customer_id, contractor_id, curator, warehouse_id, desired_date, spec_id, comment, manager_id, status, status_changed_at, created_at)"
+                      " VALUES(:number,:date,:customer_id,:contractor_id,:curator,:warehouse_id,:desired_date,:spec_id,:comment,:manager_id,:status,:status_changed_at,:created_at)", v)
     oid = cur.lastrowid
     log_history(con, user, "order", oid, "status", "", "Новая")
+    log_history(con, user, "order", oid, "curator", "", v["curator"])
     _save_order_lines(con, oid, body.get("lines") or [])
     _auto_advance(con, user, oid)
     con.commit()
@@ -480,7 +510,11 @@ def api_order_update(con, user, body, q, h, oid):
     need(not row(con, "SELECT 1 FROM orders WHERE number=? AND id<>?", (number, oid)), "Заявка с таким номером уже есть")
     if old["spec_id"] != v["spec_id"]:
         log_history(con, user, "order", oid, "spec_id", old["spec_id"], v["spec_id"])
-    con.execute("UPDATE orders SET number=:number, date=:date, customer_id=:customer_id, warehouse_id=:warehouse_id,"
+    log_history(con, user, "order", oid, "curator", old["curator"] or "", v["curator"])
+    if (old["contractor_id"] or old["customer_id"]) != v["contractor_id"]:
+        names = {r["id"]: r["name"] for r in rows(con, "SELECT id, name FROM counterparties")}
+        log_history(con, user, "order", oid, "contractor", names.get(old["contractor_id"] or old["customer_id"]), names.get(v["contractor_id"]))
+    con.execute("UPDATE orders SET number=:number, date=:date, customer_id=:customer_id, contractor_id=:contractor_id, curator=:curator, warehouse_id=:warehouse_id,"
                 " desired_date=:desired_date, spec_id=:spec_id, comment=:comment, manager_id=:manager_id WHERE id=:id",
                 dict(v, number=number, id=oid))
     if "lines" in body:
@@ -681,6 +715,8 @@ def api_po_delete(con, user, body, q, h, pid):
 def _shipment_out(s, sh):
     x = {k: v for k, v in sh.items()}
     x["counterparty"] = s.cps.get(sh["counterparty_id"], {}).get("name")
+    x["contractor"] = s.cps.get(sh.get("contractor_id"), {}).get("name")
+    x["docs_label"] = "все" if sh["docs_complete"] else ", ".join(sh["docs_missing"])
     x["warehouse"] = s.warehouses.get(sh["warehouse_id"], {}).get("name")
     o = s.orders.get(sh["order_id"])
     x["order_number"] = o["number"] if o else None
@@ -714,6 +750,8 @@ def api_shipment(con, user, body, q, h, sid):
     x = _shipment_out(s, s.shipments[sid])
     x["candidates"] = [dict(id=o["id"], number=o["number"], date=o["date"], remaining=o["total_remaining"])
                        for o in s.orders.values() if o["customer_id"] == x["counterparty_id"] and o["eff_status"] != "cancelled"]
+    x["history"] = _history(con, "shipment", sid)
+    x["has_payments"] = any(p["target_type"] == "shipment" and p["target_id"] == sid for p in s.payments)
     return x
 
 
@@ -739,6 +777,8 @@ def api_receipt(con, user, body, q, h, rid):
     x = _receipt_out(s, s.receipts[rid])
     x["candidates"] = [dict(id=p["id"], number=p["number"], date=p["date"], remaining=p["total_remaining"])
                        for p in s.pos.values() if p["supplier_id"] == x["counterparty_id"] and p["eff_status"] != "cancelled"]
+    x["history"] = _history(con, "receipt", rid)
+    x["has_payments"] = any(p["target_type"] == "receipt" and p["target_id"] == rid for p in s.payments)
     return x
 
 
@@ -765,6 +805,590 @@ def api_receipt_prices(con, user, body, q, h, rid):
             n += 1
     con.commit()
     return {"updated": n}
+
+
+# ---------- ручной ввод отгрузок и приходов (ТЗ §3а) ----------
+def _pair(body, key, label, required=False):
+    no, dt = (body.get(key + "_no") or "").strip(), body.get(key + "_date") or None
+    if required:
+        need(no and dt, f"Укажите номер и дату {label}")
+    need(bool(no) == bool(dt), f"{label[0].upper() + label[1:]}: номер и дата заполняются вместе")
+    return no, dt
+
+
+def _doc_lines(body, what):
+    lines = body.get("lines") or []
+    need(lines, f"Добавьте позиции {what}")
+    out = []
+    for i, l in enumerate(lines):
+        pid = int(l.get("product_id") or 0)
+        need(pid, f"Строка {i + 1}: выберите позицию")
+        q = float(l.get("qty") or 0)
+        need(q > 0, f"Строка {i + 1}: количество должно быть больше нуля")
+        price = l.get("price")
+        out.append(dict(product_id=pid, qty=q, price=None if price in (None, "") else float(price)))
+    return out
+
+
+def _shipment_vals(con, body, sid=None):
+    s = logic.Snap(con)
+    oid = int(body.get("order_id") or 0)
+    need(oid, "Укажите заявку")
+    o = s.orders.get(oid)
+    need(o, "Заявка не найдена")
+    need(o["eff_status"] != "cancelled", "Заявка отменена — отгрузка невозможна")
+    doc_date = body.get("doc_date") or s.today.isoformat()
+    wh = int(body.get("warehouse_id") or o["warehouse_id"])
+    need(wh in s.warehouses, "Склад не найден")
+    proxy = _pair(body, "proxy", "доверенности", required=True)
+    ttn = _pair(body, "ttn", "ТТН", required=True)
+    need(ttn[1] >= doc_date, "Дата ТТН не может быть раньше даты отгрузки")
+    invoice = _pair(body, "invoice", "накладной")
+    esf = _pair(body, "esf", "ЭСФ")
+    own = {}
+    if sid and sid in s.shipments:
+        for l in s.shipments[sid]["lines"]:
+            own[l["product_id"]] = own.get(l["product_id"], 0) + l["qty"]
+    lines, want, warnings = _doc_lines(body, "отгрузки"), {}, []
+    for l in lines:
+        ols = [x for x in o["lines"] if x["product_id"] == l["product_id"]]
+        prod = s.products.get(l["product_id"])
+        need(prod, "Позиция не найдена")
+        need(ols, f"{prod['name']}: этой позиции нет в заявке {o['number']}")
+        if l["price"] is None:
+            l["price"] = ols[0]["sale_price"]
+        want[l["product_id"]] = want.get(l["product_id"], 0) + l["qty"]
+    for pid, q in want.items():
+        prod = s.products[pid]
+        rem = sum(x["remaining"] for x in o["lines"] if x["product_id"] == pid) + own.get(pid, 0)
+        need(q <= rem + logic.EPS, f"{prod['name']}: к отгрузке по заявке осталось {logic.qty(rem)} {prod['unit']}, указано {logic.qty(q)}")
+        have = s.on_hand.get((wh, pid), 0) + (own.get(pid, 0) if sid and s.shipments[sid]["warehouse_id"] == wh else 0)
+        if have < q - logic.EPS:
+            warnings.append(f"{prod['name']}: на складе «{s.warehouses[wh]['name']}» в наличии {logic.qty(have)} {prod['unit']}, "
+                            f"отгружается {logic.qty(q)} — остаток уйдёт в минус")
+    head = dict(doc_date=doc_date, counterparty_id=o["customer_id"], warehouse_id=wh, order_id=oid, order_key=o["number"],
+                proxy_no=proxy[0], proxy_date=proxy[1], ttn_no=ttn[0], ttn_date=ttn[1], invoice_no=invoice[0],
+                invoice_date=invoice[1], esf_no=esf[0], esf_date=esf[1], comment=body.get("comment") or "")
+    return head, lines, warnings, o
+
+
+def _save_lines(con, table, fk, doc_id, lines, with_cost=False):
+    con.execute(f"DELETE FROM {table} WHERE {fk}=?", (doc_id,))
+    for l in lines:
+        price = l["price"] or 0
+        if with_cost:
+            con.execute(f"INSERT INTO {table}({fk}, product_id, qty, price, amount, cost) VALUES(?,?,?,?,?,NULL)",
+                        (doc_id, l["product_id"], l["qty"], price, round(price * l["qty"], 2)))
+        else:
+            con.execute(f"INSERT INTO {table}({fk}, product_id, qty, price, amount) VALUES(?,?,?,?,?)",
+                        (doc_id, l["product_id"], l["qty"], price, round(price * l["qty"], 2)))
+
+
+def _lines_text(con, lines):
+    names = {r["id"]: r["name"] for r in rows(con, "SELECT id, name FROM products")}
+    return "; ".join(f"{names.get(l['product_id'])} {logic.qty(l['qty'])}" for l in lines)
+
+
+@route("POST", "/api/shipments")
+def api_shipment_create(con, user, body, q, h):
+    head, lines, warnings, o = _shipment_vals(con, body)
+    st = db.get_settings(con)
+    no = (body.get("doc_no") or "").strip() or next_number(con, "shipments", st["shipment_prefix"], "doc_no", only_prefix=True)
+    need(not row(con, "SELECT 1 FROM shipments WHERE doc_no=? AND doc_date=?", (no, head["doc_date"])),
+         "Отгрузка с таким номером и датой уже есть")
+    head.update(doc_no=no, source="manual", created_by=user["id"], created_at=now_ts(), imported_at=None)
+    cols = ", ".join(head)
+    cur = con.execute(f"INSERT INTO shipments({cols}) VALUES({', '.join(':' + k for k in head)})", head)
+    sid = cur.lastrowid
+    _save_lines(con, "shipment_lines", "shipment_id", sid, lines, with_cost=True)
+    log_history(con, user, "shipment", sid, "created", "", f"Отгрузка {no} от {logic.fmt(head['doc_date'])}: {_lines_text(con, lines)}")
+    log_history(con, user, "order", o["id"], "shipment", "", f"Отгрузка {no}: {_lines_text(con, lines)}")
+    con.commit()
+    return {"id": sid, "doc_no": no, "warnings": warnings}
+
+
+@route("PUT", r"/api/shipments/(\d+)")
+def api_shipment_update(con, user, body, q, h, sid):
+    old = row(con, "SELECT * FROM shipments WHERE id=?", (sid,))
+    need(old, "Отгрузка не найдена")
+    need(old["source"] == "manual", "Отгрузку из 1С изменяют в 1С; здесь можно внести документы и привязку к заявке")
+    head, lines, warnings, o = _shipment_vals(con, body, sid)
+    no = (body.get("doc_no") or old["doc_no"]).strip()
+    need(not row(con, "SELECT 1 FROM shipments WHERE doc_no=? AND doc_date=? AND id<>?", (no, head["doc_date"], sid)),
+         "Отгрузка с таким номером и датой уже есть")
+    head["doc_no"] = no
+    for k in ("doc_no", "doc_date", "warehouse_id", "order_id", "proxy_no", "proxy_date", "ttn_no", "ttn_date",
+              "invoice_no", "invoice_date", "esf_no", "esf_date"):
+        log_history(con, user, "shipment", sid, k, old[k], head[k])
+    old_lines = rows(con, "SELECT * FROM shipment_lines WHERE shipment_id=?", (sid,))
+    log_history(con, user, "shipment", sid, "lines", _lines_text(con, old_lines), _lines_text(con, lines))
+    con.execute(f"UPDATE shipments SET {', '.join(k + '=:' + k for k in head)} WHERE id=:id", dict(head, id=sid))
+    _save_lines(con, "shipment_lines", "shipment_id", sid, lines, with_cost=True)
+    con.commit()
+    return {"ok": True, "warnings": warnings}
+
+
+@route("DELETE", r"/api/shipments/(\d+)")
+def api_shipment_delete(con, user, body, q, h, sid):
+    old = row(con, "SELECT * FROM shipments WHERE id=?", (sid,))
+    need(old, "Отгрузка не найдена")
+    need(old["source"] == "manual", "Отгрузку из 1С удаляют в 1С")
+    need(not row(con, "SELECT 1 FROM payments WHERE target_type='shipment' AND target_id=?", (sid,)),
+         "К отгрузке привязана оплата — удалить нельзя")
+    lines = rows(con, "SELECT * FROM shipment_lines WHERE shipment_id=?", (sid,))
+    log_history(con, user, "shipment", sid, "deleted", f"Отгрузка {old['doc_no']}: {_lines_text(con, lines)}", "удалена")
+    if old["order_id"]:
+        log_history(con, user, "order", old["order_id"], "shipment", f"Отгрузка {old['doc_no']}", "удалена")
+    con.execute("DELETE FROM shipment_lines WHERE shipment_id=?", (sid,))
+    con.execute("DELETE FROM shipments WHERE id=?", (sid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("PUT", r"/api/shipments/(\d+)/docs")
+def api_shipment_docs(con, user, body, q, h, sid):
+    old = row(con, "SELECT * FROM shipments WHERE id=?", (sid,))
+    need(old, "Отгрузка не найдена")
+    vals = {}
+    for key, label in (("proxy", "доверенности"), ("ttn", "ТТН"), ("invoice", "накладной"), ("esf", "ЭСФ")):
+        if key + "_no" not in body and key + "_date" not in body:
+            continue
+        no, dt = _pair(body, key, label, required=old["source"] == "manual" and key in ("proxy", "ttn"))
+        vals[key + "_no"], vals[key + "_date"] = no, dt
+    if vals.get("ttn_date"):
+        need(vals["ttn_date"] >= old["doc_date"], "Дата ТТН не может быть раньше даты отгрузки")
+    for k, v in vals.items():
+        log_history(con, user, "shipment", sid, k, old[k], v)
+    if vals:
+        con.execute(f"UPDATE shipments SET {', '.join(k + '=?' for k in vals)} WHERE id=?", (*vals.values(), sid))
+    con.commit()
+    return {"ok": True}
+
+
+def _receipt_vals(con, body):
+    s = logic.Snap(con)
+    po_id = int(body.get("po_id") or 0) or None
+    po = s.pos.get(po_id) if po_id else None
+    need(not po_id or po, "Заказ поставщику не найден")
+    supplier = int(body.get("counterparty_id") or (po["supplier_id"] if po else 0))
+    need(supplier, "Укажите поставщика")
+    wh = int(body.get("warehouse_id") or (po["warehouse_id"] if po else 0))
+    need(wh in s.warehouses, "Укажите склад прихода")
+    lines = _doc_lines(body, "прихода")
+    for l in lines:
+        prod = s.products.get(l["product_id"])
+        need(prod, "Позиция не найдена")
+        if l["price"] is None:
+            pl = next((x for x in (po["lines"] if po else []) if x["product_id"] == l["product_id"]), None)
+            l["price"] = pl["price"] if pl else prod["purchase_price"]
+    diffs = [dict(product_id=l["product_id"], product=s.products[l["product_id"]]["name"], price=l["price"],
+                  purchase_price=s.products[l["product_id"]]["purchase_price"]) for l in lines
+             if l["price"] and abs(l["price"] - s.products[l["product_id"]]["purchase_price"]) > 0.001]
+    head = dict(doc_date=body.get("doc_date") or s.today.isoformat(), counterparty_id=supplier, warehouse_id=wh,
+                po_id=po_id, po_key=po["number"] if po else "", comment=body.get("comment") or "")
+    return head, lines, diffs
+
+
+@route("POST", "/api/receipts")
+def api_receipt_create(con, user, body, q, h):
+    head, lines, diffs = _receipt_vals(con, body)
+    st = db.get_settings(con)
+    no = (body.get("doc_no") or "").strip() or next_number(con, "receipts", st["receipt_prefix"], "doc_no", only_prefix=True)
+    need(not row(con, "SELECT 1 FROM receipts WHERE doc_no=? AND doc_date=?", (no, head["doc_date"])),
+         "Приход с таким номером и датой уже есть")
+    head.update(doc_no=no, source="manual", created_by=user["id"], created_at=now_ts(), imported_at=None)
+    cur = con.execute(f"INSERT INTO receipts({', '.join(head)}) VALUES({', '.join(':' + k for k in head)})", head)
+    rid = cur.lastrowid
+    _save_lines(con, "receipt_lines", "receipt_id", rid, lines)
+    log_history(con, user, "receipt", rid, "created", "", f"Приход {no} от {logic.fmt(head['doc_date'])}: {_lines_text(con, lines)}")
+    if head["po_id"]:
+        log_history(con, user, "po", head["po_id"], "receipt", "", f"Приход {no}: {_lines_text(con, lines)}")
+    covered = logic.auto_cover(con, user["id"], [head["warehouse_id"]])
+    con.commit()
+    return {"id": rid, "doc_no": no, "price_diffs": diffs, "auto_reserved": covered}
+
+
+@route("PUT", r"/api/receipts/(\d+)")
+def api_receipt_update(con, user, body, q, h, rid):
+    old = row(con, "SELECT * FROM receipts WHERE id=?", (rid,))
+    need(old, "Приход не найден")
+    need(old["source"] == "manual", "Поступление из 1С изменяют в 1С; здесь можно изменить привязку к заказу")
+    head, lines, diffs = _receipt_vals(con, body)
+    no = (body.get("doc_no") or old["doc_no"]).strip()
+    need(not row(con, "SELECT 1 FROM receipts WHERE doc_no=? AND doc_date=? AND id<>?", (no, head["doc_date"], rid)),
+         "Приход с таким номером и датой уже есть")
+    head["doc_no"] = no
+    for k in ("doc_no", "doc_date", "counterparty_id", "warehouse_id", "po_id"):
+        log_history(con, user, "receipt", rid, k, old[k], head[k])
+    old_lines = rows(con, "SELECT * FROM receipt_lines WHERE receipt_id=?", (rid,))
+    log_history(con, user, "receipt", rid, "lines", _lines_text(con, old_lines), _lines_text(con, lines))
+    con.execute(f"UPDATE receipts SET {', '.join(k + '=:' + k for k in head)} WHERE id=:id", dict(head, id=rid))
+    _save_lines(con, "receipt_lines", "receipt_id", rid, lines)
+    covered = logic.auto_cover(con, user["id"], [head["warehouse_id"]])
+    con.commit()
+    return {"ok": True, "price_diffs": diffs, "auto_reserved": covered}
+
+
+@route("DELETE", r"/api/receipts/(\d+)")
+def api_receipt_delete(con, user, body, q, h, rid):
+    old = row(con, "SELECT * FROM receipts WHERE id=?", (rid,))
+    need(old, "Приход не найден")
+    need(old["source"] == "manual", "Поступление из 1С удаляют в 1С")
+    need(not row(con, "SELECT 1 FROM payments WHERE target_type='receipt' AND target_id=?", (rid,)),
+         "К приходу привязана оплата — удалить нельзя")
+    lines = rows(con, "SELECT * FROM receipt_lines WHERE receipt_id=?", (rid,))
+    log_history(con, user, "receipt", rid, "deleted", f"Приход {old['doc_no']}: {_lines_text(con, lines)}", "удалён")
+    con.execute("DELETE FROM receipt_lines WHERE receipt_id=?", (rid,))
+    con.execute("DELETE FROM receipts WHERE id=?", (rid,))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- перемещения между складами (ТЗ §6) ----------
+def _transfer_out(s, t, full=False):
+    x = {k: v for k, v in t.items() if k != "lines" or full}
+    x["from_name"] = s.warehouses.get(t["from_wh"], {}).get("name")
+    x["to_name"] = s.warehouses.get(t["to_wh"], {}).get("name")
+    o = s.orders.get(t["order_id"])
+    x["order_number"] = o["number"] if o else None
+    x["author"] = s.users.get(t["created_by"], {}).get("name")
+    if full:
+        x["lines"] = [dict(l, product=s.products.get(l["product_id"], {}).get("name"),
+                           unit=s.products.get(l["product_id"], {}).get("unit"),
+                           available=s.on_hand.get((t["from_wh"], l["product_id"]), 0)) for l in t["lines"]]
+    return x
+
+
+def _transfer_head(body, s):
+    f, t = int(body.get("from_wh") or 0), int(body.get("to_wh") or 0)
+    need(f in s.warehouses, "Укажите склад-отправитель")
+    need(t in s.warehouses, "Укажите склад-получатель")
+    need(f != t, "Склад-отправитель и склад-получатель должны различаться")
+    cost = float(body.get("delivery_cost") or 0)
+    need(cost >= 0, "Стоимость доставки не может быть отрицательной")
+    ttn = _pair(body, "ttn", "ТТН")
+    oid = int(body.get("order_id") or 0) or None
+    need(not oid or oid in s.orders, "Заявка не найдена")
+    return dict(date=body.get("date") or s.today.isoformat(), from_wh=f, to_wh=t, delivery_cost=cost,
+                ttn_no=ttn[0], ttn_date=ttn[1], order_id=oid, comment=body.get("comment") or "")
+
+
+def _transfer_warnings(s, head, lines, own=None):
+    out = []
+    want = {}
+    for l in lines:
+        want[l["product_id"]] = want.get(l["product_id"], 0) + l["qty"]
+    for pid, q in want.items():
+        have = s.on_hand.get((head["from_wh"], pid), 0) + (own or {}).get(pid, 0)
+        if have < q - logic.EPS:
+            p = s.products[pid]
+            out.append(f"{p['name']}: на складе-отправителе в наличии {logic.qty(have)} {p['unit']}, перемещается {logic.qty(q)}")
+    return out
+
+
+@route("GET", "/api/transfers")
+def api_transfers(con, user, body, q, h):
+    s = logic.Snap(con)
+    return [_transfer_out(s, t) for t in sorted(s.transfers.values(), key=lambda t: (t["date"], t["id"]), reverse=True)]
+
+
+@route("GET", r"/api/transfers/(\d+)")
+def api_transfer(con, user, body, q, h, tid):
+    s = logic.Snap(con)
+    need(tid in s.transfers, "Перемещение не найдено")
+    x = _transfer_out(s, s.transfers[tid], full=True)
+    x["history"] = _history(con, "transfer", tid)
+    return x
+
+
+@route("POST", "/api/transfers")
+def api_transfer_create(con, user, body, q, h):
+    s = logic.Snap(con)
+    head = _transfer_head(body, s)
+    lines = _doc_lines(body, "перемещения")
+    for l in lines:
+        need(l["product_id"] in s.products, "Позиция не найдена")
+    st = db.get_settings(con)
+    number = (body.get("number") or "").strip() or next_number(con, "transfers", st["transfer_prefix"])
+    need(not row(con, "SELECT 1 FROM transfers WHERE number=?", (number,)), "Перемещение с таким номером уже есть")
+    head.update(number=number, status="transit", created_by=user["id"], created_at=now_ts())
+    cur = con.execute(f"INSERT INTO transfers({', '.join(head)}) VALUES({', '.join(':' + k for k in head)})", head)
+    tid = cur.lastrowid
+    for l in lines:
+        con.execute("INSERT INTO transfer_lines(transfer_id, product_id, qty) VALUES(?,?,?)", (tid, l["product_id"], l["qty"]))
+    log_history(con, user, "transfer", tid, "status", "", f"В пути: {_lines_text(con, lines)}")
+    warnings = _transfer_warnings(s, head, lines)
+    con.commit()
+    return {"id": tid, "number": number, "warnings": warnings}
+
+
+@route("PUT", r"/api/transfers/(\d+)")
+def api_transfer_update(con, user, body, q, h, tid):
+    s = logic.Snap(con)
+    old = s.transfers.get(tid)
+    need(old, "Перемещение не найдено")
+    need(old["status"] != "cancelled", "Перемещение отменено — изменить нельзя")
+    if old["status"] == "received":
+        # после приёмки меняются только стоимость доставки, ТТН, заявка и комментарий
+        body = dict(body, from_wh=old["from_wh"], to_wh=old["to_wh"], date=old["date"])
+    head = _transfer_head(body, s)
+    if old["status"] == "received":
+        head = {k: head[k] for k in ("delivery_cost", "ttn_no", "ttn_date", "order_id", "comment")}
+    for k, v in head.items():
+        log_history(con, user, "transfer", tid, k, old[k], v)
+    con.execute(f"UPDATE transfers SET {', '.join(k + '=:' + k for k in head)} WHERE id=:id", dict(head, id=tid))
+    warnings = []
+    if old["status"] == "transit" and "lines" in body:
+        lines = _doc_lines(body, "перемещения")
+        log_history(con, user, "transfer", tid, "lines", _lines_text(con, old["lines"]), _lines_text(con, lines))
+        con.execute("DELETE FROM transfer_lines WHERE transfer_id=?", (tid,))
+        for l in lines:
+            con.execute("INSERT INTO transfer_lines(transfer_id, product_id, qty) VALUES(?,?,?)", (tid, l["product_id"], l["qty"]))
+        own = {}
+        for l in old["lines"]:
+            own[l["product_id"]] = own.get(l["product_id"], 0) + l["qty"]
+        warnings = _transfer_warnings(s, dict(old, **head), lines, own if head.get("from_wh") == old["from_wh"] else None)
+    con.commit()
+    return {"ok": True, "warnings": warnings}
+
+
+@route("POST", r"/api/transfers/(\d+)/receive")
+def api_transfer_receive(con, user, body, q, h, tid):
+    t = row(con, "SELECT * FROM transfers WHERE id=?", (tid,))
+    need(t, "Перемещение не найдено")
+    need(t["status"] == "transit", "Принять можно только перемещение в пути")
+    dt = body.get("date") or logic.get_today().isoformat()
+    need(dt >= t["date"], "Дата приёмки не может быть раньше даты отправки")
+    got = {int(k): v for k, v in (body.get("lines") or {}).items()}
+    for l in rows(con, "SELECT * FROM transfer_lines WHERE transfer_id=?", (tid,)):
+        qr = float(got[l["id"]]) if got.get(l["id"]) not in (None, "") else l["qty"]
+        need(qr >= 0, "Принятое количество не может быть отрицательным")
+        con.execute("UPDATE transfer_lines SET qty_received=? WHERE id=?", (qr, l["id"]))
+    con.execute("UPDATE transfers SET status='received', received_date=?, received_at=? WHERE id=?", (dt, now_ts(), tid))
+    log_history(con, user, "transfer", tid, "status", "В пути", f"Принято {logic.fmt(dt)}")
+    covered = logic.auto_cover(con, user["id"], [t["to_wh"]])
+    con.commit()
+    return {"ok": True, "auto_reserved": covered}
+
+
+@route("POST", r"/api/transfers/(\d+)/cancel")
+def api_transfer_cancel(con, user, body, q, h, tid):
+    t = row(con, "SELECT * FROM transfers WHERE id=?", (tid,))
+    need(t, "Перемещение не найдено")
+    need(t["status"] == "transit", "Отменить можно только перемещение в пути")
+    con.execute("UPDATE transfers SET status='cancelled' WHERE id=?", (tid,))
+    log_history(con, user, "transfer", tid, "status", "В пути", "Отменено")
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- дополнительные расходы (ТЗ §9) ----------
+def _expense_out(s, e):
+    x = dict(e)
+    x["warehouse"] = s.warehouses.get(e["warehouse_id"], {}).get("name")
+    o = s.orders.get(e["order_id"])
+    x["order_number"] = o["number"] if o else None
+    tr = s.transfers.get(e.get("transfer_id"))
+    x["transfer_number"] = tr["number"] if tr else None
+    x["author"] = s.users.get(e.get("created_by"), {}).get("name")
+    return x
+
+
+def _expense_vals(body, s):
+    need(body.get("date"), "Укажите дату")
+    t = body.get("type")
+    need(t != "transfer_delivery", "Доставка при перемещении попадает в расходы автоматически из перемещения")
+    need(t in logic.EXPENSE_MANUAL, "Укажите тип расхода")
+    amt = float(body.get("amount") or 0)
+    need(amt > 0, "Сумма должна быть больше нуля")
+    comment = (body.get("comment") or "").strip()
+    need(t != "other" or comment, "Для прочих расходов комментарий обязателен")
+    wh = int(body.get("warehouse_id") or 0) or None
+    need(not wh or wh in s.warehouses, "Склад не найден")
+    oid = int(body.get("order_id") or 0) or None
+    need(not oid or oid in s.orders, "Заявка не найдена")
+    return dict(date=body["date"], type=t, amount=amt, warehouse_id=wh, order_id=oid,
+                doc_no=(body.get("doc_no") or "").strip(), doc_date=body.get("doc_date") or None, comment=comment)
+
+
+@route("GET", "/api/expenses")
+def api_expenses(con, user, body, q, h):
+    s = logic.Snap(con)
+    f, t = _period(s, q)
+    items = sorted(s.expenses_in(f, t), key=lambda e: (e["date"], e.get("id") or 0), reverse=True)
+    dash = s.dashboard(f, t)
+    return dict(items=[_expense_out(s, e) for e in items], summary=s.expenses_summary(f, t),
+                profit_calc=dash["profit_calc"], profit_after=dash["profit_after"], period=dict(date_from=f, date_to=t))
+
+
+@route("POST", "/api/expenses")
+def api_expense_create(con, user, body, q, h):
+    v = _expense_vals(body, logic.Snap(con))
+    v.update(created_by=user["id"], created_at=now_ts())
+    cur = con.execute(f"INSERT INTO expenses({', '.join(v)}) VALUES({', '.join(':' + k for k in v)})", v)
+    log_history(con, user, "expense", cur.lastrowid, "created", "", f"{logic.EXPENSE_TYPES[v['type']]}: {logic.money(v['amount'])}")
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/expenses/(\d+)")
+def api_expense_update(con, user, body, q, h, eid):
+    old = row(con, "SELECT * FROM expenses WHERE id=?", (eid,))
+    need(old, "Расход не найден")
+    v = _expense_vals(body, logic.Snap(con))
+    for k, val in v.items():
+        log_history(con, user, "expense", eid, k, old[k], val)
+    con.execute(f"UPDATE expenses SET {', '.join(k + '=:' + k for k in v)} WHERE id=:id", dict(v, id=eid))
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/expenses/(\d+)")
+def api_expense_delete(con, user, body, q, h, eid):
+    old = row(con, "SELECT * FROM expenses WHERE id=?", (eid,))
+    need(old, "Расход не найден (расходы из перемещений меняются в самом перемещении)")
+    log_history(con, user, "expense", eid, "deleted", f"{logic.EXPENSE_TYPES.get(old['type'], old['type'])}: {logic.money(old['amount'])}", "удалён")
+    con.execute("DELETE FROM expenses WHERE id=?", (eid,))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- выгрузка всех данных в Excel (ТЗ §10) ----------
+def export_sheets(con):
+    """Листы выгрузки: (название, заголовки, строки). Пароли, соли и сессии не выгружаются."""
+    s = logic.Snap(con)
+    f = logic.fmt
+    cp = lambda i: s.cps.get(i, {}).get("name", "")
+    wh = lambda i: s.warehouses.get(i, {}).get("name", "")
+    pr = lambda i: s.products.get(i, {}).get("name", "")
+    num = lambda o, k="number": o[k] if o else ""
+    yes = lambda b: "да" if b else "нет"
+    sheets = []
+    sheets.append(("Номенклатура", ["Код", "Наименование", "Ед.", "Группа", "Закуп, ₸", "Наценка, %", "Цена продажи, ₸", "Прибыль на ед., ₸", "Мин. остаток"],
+                   [[p["code"], p["name"], p["unit"], p["grp"], p["purchase_price"], p["markup"], p["sale_price"], p["unit_profit"], p["min_stock"]]
+                    for p in (_product_out(x) for x in s.products.values())]))
+    types = {"customer": "Заказчик", "supplier": "Поставщик", "both": "Заказчик и поставщик"}
+    sheets.append(("Контрагенты", ["Наименование", "Тип", "Отсрочка, дн.", "Контакт"],
+                   [[c["name"], types.get(c["type"], c["type"]), c["deferral_days"], c["contact"]] for c in s.cps.values()]))
+    sheets.append(("Склады", ["Склад", "Последняя загрузка остатков 1С"],
+                   [[w["name"], (s.snap_at.get(w["id"]) or "").replace("T", " ")] for w in s.warehouses.values()]))
+    df, dt = s.default_period()
+    rows_ = []
+    for r in s.stock_table(df, dt):
+        for w in r["warehouses"] + [dict(r["total"], warehouse="Итого")]:
+            if not any(abs(w.get(k) or 0) > logic.EPS for k in s.CELL_KEYS):
+                continue
+            rows_.append([r["code"], r["name"], w["warehouse"], w["on_hand"], w["reserved"], w["shipped"], w["received"],
+                          w["moved_in"], w["moved_out"], w["expected_ok"], w["delayed"], w["in_transit"], w["available"],
+                          w["shortage"], w["shortage_after"]])
+    sheets.append((f"Остатки {f(df)[3:]}", ["Код", "Номенклатура", "Склад", "В наличии", "В резерве", "Отгружено", "Пришло",
+                                            "Перемещено (приход)", "Перемещено (расход)", "Ожидается", "Задерживается",
+                                            "В пути между складами", "Свободно", "Не хватает", "Не хватает с учётом приходов"], rows_))
+    res_rows = []
+    for o in s.orders.values():
+        if o["active"]:
+            for l in o["lines"]:
+                if l["reserved_eff"] > logic.EPS or l["unreserved"] > logic.EPS:
+                    res_rows.append([wh(o["warehouse_id"]), pr(l["product_id"]), o["number"], cp(o["customer_id"]),
+                                     cp(o["contractor_eff"]), o.get("curator") or "", f(o["desired_date"]), l["reserved_eff"], l["unreserved"]])
+    sheets.append(("Резервы по заявкам", ["Склад", "Позиция", "Заявка", "Заказчик", "Подрядчик", "Куратор", "Желаемая дата",
+                                         "Резерв", "Без резерва"], res_rows))
+    orders = sorted(s.orders.values(), key=lambda o: (o["date"], o["id"]))
+    sheets.append(("Заявки", ["Номер", "Дата", "Заказчик", "Подрядчик", "Куратор", "Склад", "Желаемая дата", "Статус",
+                              "Спецификация", "Сумма, ₸", "Отгружено, ₸", "Оплачено, ₸", "Долг, ₸", "Плановая прибыль, ₸",
+                              "Доп. расходы, ₸", "Прибыль после расходов, ₸", "Менеджер", "Комментарий"],
+                   [[o["number"], f(o["date"]), cp(o["customer_id"]), cp(o["contractor_eff"]), o.get("curator") or "",
+                     wh(o["warehouse_id"]), f(o["desired_date"]), logic.ORDER_STATUSES[o["eff_status"]],
+                     num(s.specs.get(o["spec_id"])), o["amount"], o["shipped_amount"], o["paid"], o["debt"], o["plan_profit"],
+                     o["expenses_total"], o["plan_profit_after"], s.users.get(o["manager_id"], {}).get("name", ""), o["comment"]]
+                    for o in orders]))
+    sheets.append(("Строки заявок", ["Заявка", "Позиция", "Количество", "Закуп, ₸", "Цена продажи, ₸", "Сумма, ₸",
+                                    "Отгружено", "Резерв", "Без резерва"],
+                   [[o["number"], pr(l["product_id"]), l["qty"], l["purchase_price"], l["sale_price"], l["amount"],
+                     l["shipped"], l["reserved_eff"], l["unreserved"]] for o in orders for l in o["lines"]]))
+    kinds = {"customer": "С заказчиком", "supplier": "С поставщиком"}
+    sheets.append(("Спецификации", ["Номер", "Тип", "Контрагент", "Дата", "Действует до", "Срок подписания", "Статус",
+                                   "Дата подписания", "Оригинал получен", "Комментарий"],
+                   [[sp["number"], kinds[sp["kind"]], cp(sp["counterparty_id"]), f(sp["date"]), f(sp["valid_until"]),
+                     f(sp["sign_deadline"]), logic.SPEC_STATUSES[sp["status"]], f(sp.get("signed_date")),
+                     f(sp.get("original_date")) if sp.get("original_date") else "", sp["comment"]] for sp in s.specs.values()]))
+    ships = sorted(s.shipments.values(), key=lambda x: (x["doc_date"], x["id"]))
+    sheets.append(("Отгрузки", ["Номер", "Дата", "Источник", "Заказчик", "Подрядчик", "Склад", "Заявка", "Доверенность №",
+                               "Дата доверенности", "ТТН №", "Дата ТТН", "Накладная №", "Дата накладной", "ЭСФ №", "Дата ЭСФ",
+                               "Срок ЭСФ", "Документы", "Сумма, ₸", "Срок оплаты", "Оплачено, ₸", "Долг, ₸"],
+                   [[x["doc_no"], f(x["doc_date"]), x["source_label"], cp(x["counterparty_id"]), cp(x["contractor_id"]),
+                     wh(x["warehouse_id"]), num(s.orders.get(x["order_id"])), x.get("proxy_no") or "",
+                     f(x.get("proxy_date")) if x.get("proxy_date") else "", x.get("ttn_no") or "",
+                     f(x.get("ttn_date")) if x.get("ttn_date") else "", x.get("invoice_no") or "",
+                     f(x.get("invoice_date")) if x.get("invoice_date") else "", x.get("esf_no") or "",
+                     f(x.get("esf_date")) if x.get("esf_date") else "", f(x["esf_due"]),
+                     "все" if x["docs_complete"] else "нет: " + ", ".join(x["docs_missing"]), x["amount"], f(x["due_date"]),
+                     x["paid"], x["debt"]] for x in ships]))
+    sheets.append(("Строки отгрузок", ["Отгрузка", "Дата", "Позиция", "Количество", "Цена, ₸", "Сумма, ₸", "Себестоимость 1С, ₸"],
+                   [[x["doc_no"], f(x["doc_date"]), pr(l["product_id"]), l["qty"], l["price"], l["amount"],
+                     l["cost"] if l["cost"] is not None else ""] for x in ships for l in x["lines"]]))
+    pos = sorted(s.pos.values(), key=lambda p: (p["date"], p["id"]))
+    sheets.append(("Заказы поставщикам", ["Номер", "Дата", "Поставщик", "Склад", "Ожидается", "Статус", "Предоплата, ₸",
+                                         "Дата предоплаты", "Сумма, ₸", "Заказано", "Получено", "Осталось", "Опаздывает"],
+                   [[p["number"], f(p["date"]), cp(p["supplier_id"]), wh(p["warehouse_id"]), f(p["expected_date"]),
+                     logic.PO_STATUSES[p["eff_status"]], p["prepay_amount"] or 0, f(p["prepay_date"]), p["amount"],
+                     p["total_qty"], p["total_received"], p["total_remaining"], yes(p["late"])] for p in pos]))
+    sheets.append(("Строки заказов", ["Заказ", "Позиция", "Количество", "Цена, ₸", "Сумма, ₸", "Получено", "Осталось"],
+                   [[p["number"], pr(l["product_id"]), l["qty"], l["price"], l["amount"], l["received"], l["remaining"]]
+                    for p in pos for l in p["lines"]]))
+    recs = sorted(s.receipts.values(), key=lambda r: (r["doc_date"], r["id"]))
+    sheets.append(("Приходы", ["Номер", "Дата", "Источник", "Поставщик", "Склад", "Заказ", "Сумма, ₸", "Срок оплаты", "Оплачено, ₸", "Долг, ₸"],
+                   [[r["doc_no"], f(r["doc_date"]), r["source_label"], cp(r["counterparty_id"]), wh(r["warehouse_id"]),
+                     num(s.pos.get(r["po_id"])), r["amount"], f(r["due_date"]), r["paid"], r["debt"]] for r in recs]))
+    sheets.append(("Строки приходов", ["Приход", "Дата", "Позиция", "Количество", "Цена, ₸", "Сумма, ₸"],
+                   [[r["doc_no"], f(r["doc_date"]), pr(l["product_id"]), l["qty"], l["price"], l["amount"]] for r in recs for l in r["lines"]]))
+    trs = sorted(s.transfers.values(), key=lambda t: (t["date"], t["id"]))
+    sheets.append(("Перемещения", ["Номер", "Дата отправки", "Откуда", "Куда", "Статус", "Дата приёмки", "Доставка, ₸",
+                                  "ТТН №", "Дата ТТН", "Заявка", "Комментарий"],
+                   [[t["number"], f(t["date"]), wh(t["from_wh"]), wh(t["to_wh"]), t["status_label"],
+                     f(t["received_date"]) if t["received_date"] else "", t["delivery_cost"] or 0, t["ttn_no"] or "",
+                     f(t["ttn_date"]) if t["ttn_date"] else "", num(s.orders.get(t["order_id"])), t["comment"]] for t in trs]))
+    sheets.append(("Строки перемещений", ["Перемещение", "Позиция", "Отправлено", "Принято"],
+                   [[t["number"], pr(l["product_id"]), l["qty"], l["qty_received"] if l["qty_received"] is not None else ""]
+                    for t in trs for l in t["lines"]]))
+    dirs = {"in": "Входящая", "out": "Исходящая"}
+    sheets.append(("Оплаты", ["Дата", "Контрагент", "Направление", "Сумма, ₸", "Номер", "Основание", "Источник"],
+                   [[f(p["date"]), cp(p["counterparty_id"]), dirs[p["direction"]], p["amount"], p["doc_no"], p["basis"],
+                     logic.SOURCE_LABELS.get(p["source"], p["source"])] for p in s.payments]))
+    sheets.append(("Дебиторка", ["Заказчик", "Подрядчик", "Отгрузка", "Дата", "Заявка", "Сумма, ₸", "Оплачено, ₸", "Долг, ₸",
+                                "Срок оплаты", "Просрочка, дн."],
+                   [[cp(x["counterparty_id"]), cp(x["contractor_id"]), x["doc_no"], f(x["doc_date"]), num(s.orders.get(x["order_id"])),
+                     x["amount"], x["paid"], x["debt"], f(x["due_date"]), x["overdue_days"]]
+                    for x in sorted(s.shipments.values(), key=lambda x: x["due_date"]) if x["debt"] > logic.EPS]))
+    sheets.append(("Обязательства поставщикам", ["Поставщик", "Документ", "Сумма, ₸", "Оплачено, ₸", "К оплате, ₸", "Срок",
+                                                "Просрочка, дн.", "Учитывается в долге"],
+                   [[cp(i["cp"]), i["doc"], i["amount"], i["paid"], i["debt"], f(i["due"]), i["overdue_days"], yes(i["counted"])]
+                    for i in sorted(s.supplier_items, key=lambda i: i["due"]) if i["debt"] > logic.EPS]))
+    sheets.append(("Расходы", ["Дата", "Тип", "Сумма, ₸", "Склад", "Заявка", "Документ №", "Дата документа", "Источник", "Комментарий"],
+                   [[f(e["date"]), e["type_label"], e["amount"], wh(e["warehouse_id"]), num(s.orders.get(e["order_id"])),
+                     e["doc_no"] or "", f(e["doc_date"]) if e["doc_date"] else "",
+                     "Перемещение" if e["source"] == "transfer" else "Вручную", e["comment"]]
+                    for e in sorted(s.expenses, key=lambda e: e["date"])]))
+    sheets.append(("Прибыль по отгрузкам", ["Дата", "Отгрузка", "Заявка", "Заказчик", "Позиция", "Количество", "Выручка, ₸",
+                                           "Прибыль по закупу, ₸", "Прибыль по 1С, ₸", "Закуп оценочный"],
+                   [[f(x["date"]), x["doc_no"], num(s.orders.get(x["order_id"])), cp(x["counterparty_id"]), pr(x["product_id"]),
+                     x["qty"], x["revenue"], x["profit_calc"], x["profit_1c"] if x["profit_1c"] is not None else "", yes(x["estimated"])]
+                    for x in sorted(s.shipment_profit_lines(), key=lambda x: x["date"])]))
+    lv = {"red": "Критично", "orange": "Внимание"}
+    sheets.append((f"Требует внимания {f(s.today.isoformat())}", ["Уровень", "Блок", "Описание", "Дата", "Сумма, ₸"],
+                   [[lv[i["level"]], i["block"], i["text"], f(i["date"]) if i["date"] else "", i["amount"] if i["amount"] else ""]
+                    for i in s.attention(None)]))
+    sheets.append(("История изменений", ["Когда", "Пользователь", "Объект", "ID", "Поле", "Было", "Стало"],
+                   [[(r["at"] or "").replace("T", " "), r["user"] or "", r["entity"], r["entity_id"], r["field"], r["old"], r["new"]]
+                    for r in rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id ORDER BY h.id")]))
+    return sheets
+
+
+@route("GET", r"/api/export\.xlsx")
+def api_export(con, user, body, q, h):
+    data = xlsx_writer.write(export_sheets(con))
+    return Binary(data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                  f"dannye_{logic.get_today().isoformat()}.xlsx")
 
 
 # ---------- оплаты, долги ----------
@@ -897,7 +1521,22 @@ def api_payables(con, user, body, q, h):
 @route("GET", "/api/stock")
 def api_stock(con, user, body, q, h):
     s = logic.Snap(con)
-    return dict(rows=s.stock_rows, warehouses=list(s.warehouses.values()))
+    f, t = _period(s, q)
+    return dict(rows=s.stock_table(f, t), warehouses=list(s.warehouses.values()), period=dict(date_from=f, date_to=t))
+
+
+@route("GET", r"/api/stock/(\d+)")
+def api_stock_product(con, user, body, q, h, pid):
+    s = logic.Snap(con)
+    f, t = _period(s, q)
+    card = s.product_card(pid, f, t)
+    need(card, "Позиция не найдена")
+    return card
+
+
+def _period(s, q):
+    df, dt = s.default_period()
+    return q.get("from", [df])[0] or df, q.get("to", [dt])[0] or dt
 
 
 @route("GET", "/api/attention")
@@ -916,6 +1555,7 @@ def api_dashboard(con, user, body, q, h):
     f = q.get("from", [t.replace(day=1).isoformat()])[0]
     to = q.get("to", [t.isoformat()])[0]
     res = s.dashboard(f, to)
+    res["expenses_by_type"] = res.get("expenses_by_type", [])
     res["attention_counts"] = {}
     for i in s.attention(None):
         c = res["attention_counts"].setdefault(i["level"], 0)
@@ -1024,6 +1664,13 @@ def api_settings(con, user, body, q, h):
             if k.startswith("threshold_"):
                 v = int(v)
                 need(0 <= v <= 365, "Порог должен быть от 0 до 365 дней")
+            elif k == "auto_reserve_on_receipt":
+                v = 1 if v in (1, True, "1", "true", "on") else 0
+            elif k == "docs_control_from":
+                need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v or "")), "Укажите дату начала контроля документов")
+            elif k.endswith("_prefix"):
+                v = str(v or "").strip()
+                need(v, "Префикс номера не может быть пустым")
             db.set_setting(con, k, v)
     con.commit()
     return {"ok": True}
@@ -1154,6 +1801,8 @@ def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
                 cookie_out = ctx.set_cookie
                 if cookie_out and secure:
                     cookie_out += "; Secure"
+                if isinstance(res, Binary):
+                    return 200, res.ctype, res.data, {"Content-Disposition": f'attachment; filename="{res.filename}"'}
                 return _json(200, res, {"Set-Cookie": cookie_out} if cookie_out else None)
             except ApiError as e:
                 CON.rollback()
