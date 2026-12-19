@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f3a5f">
+<title>Контроль продаж и снабжения</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="loginForm" class="card login-card">
+    <h1>Контроль продаж и снабжения</h1>
+    <label>Логин<input name="login" autocomplete="username" required></label>
+    <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary" type="submit">Войти</button>
+    <div class="err" id="loginErr"></div>
+  </form>
+</div>
+<div id="app" class="hidden">
+  <header class="topbar">
+    <button class="burger" id="burger" aria-label="Меню">☰</button>
+    <div class="brand">Продажи · Снабжение · Склады</div>
+    <div id="importBadge" class="import-badge"></div>
+    <div class="me"><span id="meName"></span> <button class="btn link" id="logout">Выйти</button></div>
+  </header>
+  <nav id="nav" class="nav"></nav>
+  <main id="main" class="main"></main>
+</div>
+<div id="modal" class="modal hidden"><div class="modal-box"><div id="modalBody"></div></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
