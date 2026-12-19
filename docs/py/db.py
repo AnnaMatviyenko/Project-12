@@ -8,12 +8,20 @@ from datetime import date, datetime
 
 DB_PATH = os.environ.get("SALES_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "data.db"))
 
-SCHEMA = """
+# Общая часть (основная база): пользователи, сессии и список проектов.
+# Данные каждого проекта (номенклатура, цены, контрагенты, документы, настройки) — в отдельной базе по SCHEMA.
+CORE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
   role TEXT NOT NULL CHECK(role IN ('sales','supply','director')),
   pw_hash TEXT NOT NULL, salt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created TEXT);
+CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, created_at TEXT, created_by INTEGER);
+"""
+CORE_MIGRATIONS = [("sessions", "project_id", "INTEGER"), ("users", "last_project_id", "INTEGER")]
+MAIN_PROJECT_NAME = "Основной проект"
+
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS warehouses(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS products(
@@ -117,6 +125,7 @@ MIGRATIONS = [
     ("specs", "signed_date", "TEXT"),
     ("specs", "original_date", "TEXT"),
     ("transfers", "received_at", "TEXT"),
+    ("counterparties", "is_contractor", "INTEGER DEFAULT 0"),
 ]
 
 DEFAULT_SETTINGS = {
@@ -135,6 +144,8 @@ DEFAULT_SETTINGS = {
     "transfer_prefix": "ПМ-",
     "shipment_prefix": "ОТ-",
     "receipt_prefix": "ПР-",
+    "product_prefix": "Т-",             # код новой позиции, если менеджер его не указал
+    "default_markup": 0,                # наценка по умолчанию для новых позиций, %
 }
 
 DEFAULT_USERS = [
@@ -185,15 +196,31 @@ def migrate(con):
                 con.execute("INSERT OR IGNORE INTO stock_snap(warehouse_id, at) VALUES(?, ?)", (w, last))
 
 
-def init(con, with_users=True, password_file=None):
-    """password_file: если задан, начальные пароли генерируются случайно и записываются в этот файл
-    (для размещения в интернете), иначе используется DEFAULT_PASSWORD."""
+def init_project(con, default_warehouses=True):
+    """Схема и настройки по умолчанию для базы одного проекта (без пользователей и сессий)."""
     con.executescript(SCHEMA)
     migrate(con)
     for k, v in DEFAULT_SETTINGS.items():
         if k == "docs_control_from":
             v = today_iso()
         con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, json.dumps(v, ensure_ascii=False)))
+    if default_warehouses and not con.execute("SELECT 1 FROM warehouses").fetchone():
+        for n in ("Склад 1", "Склад 2", "Склад 3"):
+            con.execute("INSERT INTO warehouses(name) VALUES(?)", (n,))
+    con.commit()
+
+
+def init(con, with_users=True, password_file=None):
+    """Основная база: пользователи, сессии, проекты и данные первого проекта.
+    password_file: если задан, начальные пароли генерируются случайно и записываются в этот файл
+    (для размещения в интернете), иначе используется DEFAULT_PASSWORD."""
+    con.executescript(CORE_SCHEMA)
+    for table, col, ddl in CORE_MIGRATIONS:
+        if col not in {r[1] for r in con.execute(f"PRAGMA main.table_info({table})")}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    if not con.execute("SELECT 1 FROM projects").fetchone():
+        con.execute("INSERT INTO projects(id, name, created_at) VALUES(1, ?, ?)", (MAIN_PROJECT_NAME, now_ts()))
+    init_project(con, default_warehouses=False)
     if with_users and not con.execute("SELECT 1 FROM users").fetchone():
         lines = []
         for login, name, role in DEFAULT_USERS:
