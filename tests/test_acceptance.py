@@ -717,6 +717,90 @@ class Features(unittest.TestCase):
 
 
 
+    # ---------- Инвентаризация: фактические остатки вручную ----------
+    def test_20_inventory(self):
+        c = self.c
+        p, code = self.product()
+        p2, code2 = self.product()
+        self.stock([(self.W1, code, 10), (self.W1, code2, 4)])
+        # отгрузка после загрузки: по учёту 10 − 3 = 7
+        oid = self.order(self.W1, [(p, 3)])
+        self.ship(oid, [(p, 3)])
+        form = c.get(f"/api/inventory/{self.W1['id']}")
+        self.assertEqual(next(l for l in form["lines"] if l["product_id"] == p)["qty"], 7)
+        # пересчитали склад: факт 5 по первой позиции, вторую не трогали
+        r = c.post("/api/inventories", {"warehouse_id": self.W1["id"], "comment": "Пересчёт", "lines": [{"product_id": p, "qty": 5}]})
+        self.assertEqual(r["changed"], 1)
+        self.assertEqual(self.card(p, self.W1)["on_hand"], 5)
+        self.assertEqual(self.card(p2, self.W1)["on_hand"], 4)          # непересчитанная позиция — как по учёту
+        inv = c.get(f"/api/inventories/{r['id']}")
+        self.assertEqual((inv["lines"][0]["qty_before"], inv["lines"][0]["qty"], inv["lines"][0]["diff"]), (7, 5, -2))
+        # ручная отгрузка после инвентаризации учитывается сверху
+        o2 = self.order(self.W1, [(p, 1)])
+        self.ship(o2, [(p, 1)], doc_no="ОТ-ПОСЛЕ-ИНВ")
+        self.assertEqual(self.card(p, self.W1)["on_hand"], 4)
+        # отрицательный факт и пустой список не принимаются
+        self.assertEqual(c.call("POST", "/api/inventories", {"warehouse_id": self.W1["id"], "lines": [{"product_id": p, "qty": -1}]}, ok=False)["_status"], 400)
+        self.assertEqual(c.call("POST", "/api/inventories", {"warehouse_id": self.W1["id"], "lines": []}, ok=False)["_status"], 400)
+        self.assertTrue(any(i["id"] == r["id"] for i in c.get("/api/inventories")))
+        # в Excel — лист инвентаризаций и отгрузки по складам
+        import io
+        import zipfile
+        _, data = self.raw("/api/export.xlsx")
+        z = zipfile.ZipFile(io.BytesIO(data))
+        wb = z.read("xl/workbook.xml").decode()
+        self.assertIn("Отгрузки по складам", wb)
+        self.assertIn("Инвентаризации", wb)
+        sheets = {x[0]: x for x in server.export_sheets(server.CON)}
+        head, rows_ = sheets["Отгрузки по складам"][1], sheets["Отгрузки по складам"][2]
+        mine = [r_ for r_ in rows_ if r_[0] == self.W1["name"] and r_[1] == code]
+        self.assertEqual(mine[0][head.index("Отгружено, кол-во")], 4)   # 3 + 1 с этого склада
+        self.assertTrue(any(str(r_[0]).startswith("Итого по складу") for r_ in rows_))
+        self.assertIn("Склад", sheets["Строки отгрузок"][1])
+
+    # ---------- Пользователи: права, удаление, вход руководителя в аккаунт ----------
+    def test_21_users_access(self):
+        d = self.c
+        uid = d.post("/api/users", {"login": "mgr1", "name": "Менеджер Один", "role": "sales", "password": "secret1",
+                                    "perms": ["catalog"]})["id"]
+        m = Client(self.c.base)
+        m.post("/api/login", {"login": "mgr1", "password": "secret1"})
+        self.assertEqual(m.get("/api/me")["perms"], ["catalog"])
+        # товар без цены — можно (catalog), с ценой — нет права prices
+        m.post("/api/products", {"name": "Без цены"})
+        self.assertEqual(m.call("POST", "/api/products", {"name": "С ценой", "purchase_price": 10}, ok=False)["_status"], 403)
+        for path in ("/api/dashboard", "/api/profit", "/api/export.xlsx"):
+            self.assertEqual(m.call("GET", path, ok=False)["_status"], 403, path)
+        self.assertEqual(m.call("POST", "/api/inventories", {"warehouse_id": self.W1["id"], "lines": []}, ok=False)["_status"], 403)
+        self.assertEqual(m.call("POST", "/api/expenses", {"type": "other", "amount": 1, "date": D(0)}, ok=False)["_status"], 403)
+        self.assertEqual(m.call("POST", "/api/users", {"login": "x"}, ok=False)["_status"], 403)
+        # руководитель выдаёт права — действуют сразу
+        d.put(f"/api/users/{uid}", {"perms": ["catalog", "prices", "profit"]})
+        m.post("/api/products", {"name": "С ценой", "purchase_price": 10, "sale_price": 15})
+        m.get("/api/dashboard")
+        # вход руководителя в аккаунт менеджера (без пароля) и возврат
+        dd = Client(self.c.base)
+        dd.post("/api/login", {"login": "director", "password": db.DEFAULT_PASSWORD})
+        dd.post(f"/api/users/{uid}/login-as")
+        me = dd.get("/api/me")
+        self.assertEqual((me["login"], me["impersonator"]), ("mgr1", "Руководитель"))
+        pid = dd.post("/api/products", {"name": "От имени менеджера"})["id"]
+        hist = dd.get(f"/api/history?entity=product&id={pid}")
+        self.assertIn("вход руководителя", hist[0]["user"])
+        self.assertEqual(dd.call("POST", "/api/password", {"old": "x", "new": "yyyyyy"}, ok=False)["_status"], 400)
+        self.assertEqual(dd.call("POST", f"/api/users/{uid}/login-as", ok=False)["_status"], 403)   # в аккаунте менеджера — не руководитель
+        dd.post("/api/login-back")
+        self.assertEqual(dd.get("/api/me")["role"], "director")
+        self.assertEqual(dd.call("POST", f"/api/users/{d.get('/api/me')['id']}/login-as", ok=False)["_status"], 400)
+        # удаление: доступ закрыт сразу, логин свободен, в истории имя остаётся
+        d.call("DELETE", f"/api/users/{uid}")
+        self.assertEqual(m.call("GET", "/api/me", ok=False)["_status"], 401)
+        self.assertEqual(Client(self.c.base).call("POST", "/api/login", {"login": "mgr1", "password": "secret1"}, ok=False)["_status"], 401)
+        self.assertNotIn("mgr1", [u["login"] for u in d.get("/api/users")])
+        self.assertIn("(удалён)", d.get(f"/api/history?entity=product&id={pid}")[0]["user"])
+        d.post("/api/users", {"login": "mgr1", "name": "Новый", "role": "supply", "password": "secret2"})
+
+
 class Projects(unittest.TestCase):
     """Несколько проектов: у каждого своя номенклатура, цены, контрагенты и документы; пользователи общие."""
 
