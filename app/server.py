@@ -28,7 +28,9 @@ from db import now_ts, row, rows  # noqa: E402
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 LOCK = threading.RLock()
-CON = None
+CON = None          # основная база: пользователи, сессии, проекты и данные проекта № 1
+CORE_PATH = None
+PROJECT_CONS = {}   # id проекта -> подключение к его базе (основная база подключена к ней как core)
 
 
 class ApiError(Exception):
@@ -77,6 +79,34 @@ def next_number(con, table, prefix, col="number", only_prefix=False):
     return f"{prefix}{mx + 1:04d}"
 
 
+# ===================== ПРОЕКТЫ =====================
+def project_path(pid):
+    """Файл базы проекта: проект № 1 — основная база, остальные — рядом с ней (data_p2.db …)."""
+    if pid == 1:
+        return CORE_PATH
+    base, ext = os.path.splitext(CORE_PATH)
+    return f"{base}_p{pid}{ext or '.db'}"
+
+
+def project_con(pid):
+    """Подключение к базе проекта. Пользователи и сессии берутся из основной базы (ATTACH … AS core)."""
+    if not pid or pid == 1:
+        return CON
+    if pid in PROJECT_CONS:
+        return PROJECT_CONS[pid]
+    if not row(CON, "SELECT id FROM projects WHERE id=?", (pid,)):
+        return CON
+    con = db.connect(project_path(pid))
+    db.init_project(con, default_warehouses=False)
+    con.execute("ATTACH DATABASE ? AS core", (CORE_PATH,))
+    PROJECT_CONS[pid] = con
+    return con
+
+
+def projects_list():
+    return rows(CON, "SELECT id, name, created_at FROM projects ORDER BY id")
+
+
 # ===================== ROUTES =====================
 ROUTES = []
 
@@ -106,7 +136,8 @@ def api_login(con, user, body, q, h):
         raise ApiError("Неверный логин или пароль", 401)
     FAILED_LOGINS.pop(login.lower(), None)
     token = secrets.token_hex(24)
-    con.execute("INSERT INTO sessions(token, user_id, created) VALUES(?,?,?)", (token, u["id"], now()))
+    pid = u.get("last_project_id") if row(CON, "SELECT 1 FROM projects WHERE id=?", (u.get("last_project_id") or 0,)) else 1
+    con.execute("INSERT INTO sessions(token, user_id, created, project_id) VALUES(?,?,?,?)", (token, u["id"], now(), pid))
     con.commit()
     h.set_cookie = f"sid={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
     return {"id": u["id"], "login": u["login"], "name": u["name"], "role": u["role"]}
@@ -143,9 +174,12 @@ def api_meta(con, user, body, q, h):
     snap_today = logic.get_today()
     last = {k: (row(con, "SELECT MAX(at) AS at FROM imports WHERE kind=?", (k,)) or {}).get("at")
             for k in ("stock", "sales", "receipts", "payments")}
+    projects = projects_list()
     return dict(
         today=snap_today.isoformat(),
         user=user,
+        projects=projects,
+        project=next((p for p in projects if p["id"] == user.get("project_id")), projects[0] if projects else None),
         order_statuses=logic.ORDER_STATUSES, order_manual=logic.ORDER_MANUAL,
         po_statuses=logic.PO_STATUSES, po_manual=logic.PO_MANUAL, spec_statuses=logic.SPEC_STATUSES,
         transfer_statuses=logic.TRANSFER_STATUSES, expense_types=logic.EXPENSE_TYPES,
@@ -182,22 +216,37 @@ def api_products(con, user, body, q, h):
     return [_product_out(p) for p in rows(con, "SELECT * FROM products ORDER BY name")]
 
 
-def _product_vals(body):
-    need((body.get("code") or "").strip(), "Укажите код/артикул 1С")
+def _product_vals(body, con=None):
+    """Позицию заводит любой менеджер. Код необязателен (присвоится автоматически).
+    Цену продажи можно задать напрямую — наценка пересчитается от закупа."""
     need((body.get("name") or "").strip(), "Укажите наименование")
-    return dict(code=body["code"].strip(), name=body["name"].strip(), unit=(body.get("unit") or "шт").strip(),
-                grp=(body.get("grp") or "").strip(), purchase_price=float(body.get("purchase_price") or 0),
-                markup=float(body.get("markup") or 0), min_stock=float(body.get("min_stock") or 0))
+    pp = float(body.get("purchase_price") or 0)
+    need(pp >= 0, "Цена закупа не может быть отрицательной")
+    markup = float(body.get("markup") or 0)
+    sp = body.get("sale_price")
+    if sp not in (None, ""):
+        sp = float(sp)
+        need(sp >= 0, "Цена продажи не может быть отрицательной")
+        if pp > 0:
+            markup = round((sp / pp - 1) * 100, 4)
+        else:
+            need(sp == 0, "Чтобы задать цену продажи, укажите цену закупа")
+    code = (body.get("code") or "").strip()
+    if not code and con is not None:
+        code = next_number(con, "products", db.get_settings(con).get("product_prefix") or "Т-", "code", only_prefix=True)
+    need(code, "Укажите код позиции")
+    return dict(code=code, name=body["name"].strip(), unit=(body.get("unit") or "шт").strip(),
+                grp=(body.get("grp") or "").strip(), purchase_price=pp,
+                markup=markup, min_stock=float(body.get("min_stock") or 0))
 
 
 @route("POST", "/api/products")
 def api_product_create(con, user, body, q, h):
-    v = _product_vals(body)
-    if user["role"] == "sales" and (v["purchase_price"] or v["markup"]):
-        raise ApiError("Цену закупа и наценку задают снабжение и руководитель", 403)
+    v = _product_vals(body, con)
     need(not row(con, "SELECT id FROM products WHERE code=?", (v["code"],)), "Позиция с таким кодом уже есть")
     cur = con.execute("INSERT INTO products(code, name, unit, grp, purchase_price, markup, min_stock)"
                       " VALUES(:code,:name,:unit,:grp,:purchase_price,:markup,:min_stock)", v)
+    log_history(con, user, "product", cur.lastrowid, "created", "", f"{v['name']} ({v['code']}), закуп {logic.money(v['purchase_price'])}")
     con.commit()
     return {"id": cur.lastrowid}
 
@@ -206,13 +255,12 @@ def api_product_create(con, user, body, q, h):
 def api_product_update(con, user, body, q, h, pid):
     old = row(con, "SELECT * FROM products WHERE id=?", (pid,))
     need(old, "Позиция не найдена")
-    v = _product_vals(body)
-    if user["role"] == "sales" and (abs(v["purchase_price"] - old["purchase_price"]) > 1e-6 or abs(v["markup"] - old["markup"]) > 1e-6):
-        raise ApiError("Цену закупа и наценку меняют снабжение и руководитель", 403)
+    v = _product_vals(dict(body, code=body.get("code") or old["code"]), con)
     dup = row(con, "SELECT id FROM products WHERE code=? AND id<>?", (v["code"], pid))
     need(not dup, "Позиция с таким кодом уже есть")
     log_history(con, user, "product", pid, "purchase_price", old["purchase_price"], v["purchase_price"])
-    log_history(con, user, "product", pid, "markup", old["markup"], v["markup"])
+    log_history(con, user, "product", pid, "markup", round(old["markup"], 2), round(v["markup"], 2))
+    log_history(con, user, "product", pid, "name", old["name"], v["name"])
     con.execute("UPDATE products SET code=:code, name=:name, unit=:unit, grp=:grp, purchase_price=:purchase_price,"
                 " markup=:markup, min_stock=:min_stock WHERE id=:id", dict(v, id=pid))
     con.commit()
@@ -238,14 +286,16 @@ def _cp_vals(body):
     need((body.get("name") or "").strip(), "Укажите наименование")
     need(body.get("type") in ("customer", "supplier", "both"), "Укажите тип контрагента")
     return dict(name=body["name"].strip(), type=body["type"], deferral_days=int(body.get("deferral_days") or 0),
-                contact=(body.get("contact") or "").strip())
+                contact=(body.get("contact") or "").strip(), is_contractor=1 if body.get("is_contractor") else 0)
 
 
 @route("POST", "/api/counterparties")
 def api_cp_create(con, user, body, q, h):
     v = _cp_vals(body)
     need(not row(con, "SELECT id FROM counterparties WHERE name=?", (v["name"],)), "Контрагент с таким наименованием уже есть")
-    cur = con.execute("INSERT INTO counterparties(name, type, deferral_days, contact) VALUES(:name,:type,:deferral_days,:contact)", v)
+    cur = con.execute("INSERT INTO counterparties(name, type, deferral_days, contact, is_contractor)"
+                      " VALUES(:name,:type,:deferral_days,:contact,:is_contractor)", v)
+    log_history(con, user, "counterparty", cur.lastrowid, "created", "", v["name"])
     con.commit()
     return {"id": cur.lastrowid}
 
@@ -256,7 +306,9 @@ def api_cp_update(con, user, body, q, h, cid):
     old = row(con, "SELECT * FROM counterparties WHERE id=?", (cid,))
     need(old, "Контрагент не найден")
     log_history(con, user, "counterparty", cid, "deferral_days", old["deferral_days"], v["deferral_days"])
-    con.execute("UPDATE counterparties SET name=:name, type=:type, deferral_days=:deferral_days, contact=:contact WHERE id=:id", dict(v, id=cid))
+    log_history(con, user, "counterparty", cid, "name", old["name"], v["name"])
+    con.execute("UPDATE counterparties SET name=:name, type=:type, deferral_days=:deferral_days, contact=:contact,"
+                " is_contractor=:is_contractor WHERE id=:id", dict(v, id=cid))
     con.commit()
     return {"ok": True}
 
@@ -793,7 +845,6 @@ def api_receipt_link(con, user, body, q, h, rid):
 
 @route("POST", r"/api/receipts/(\d+)/update-prices")
 def api_receipt_prices(con, user, body, q, h, rid):
-    require_role(user, "supply", "director")
     n = 0
     for l in rows(con, "SELECT * FROM receipt_lines WHERE receipt_id=?", (rid,)):
         if body.get("line_ids") and l["id"] not in body["line_ids"]:
@@ -1554,13 +1605,103 @@ def api_dashboard(con, user, body, q, h):
     t = s.today
     f = q.get("from", [t.replace(day=1).isoformat()])[0]
     to = q.get("to", [t.isoformat()])[0]
+    return _dashboard_for(con, f, to)
+
+
+def _dashboard_for(con, f, to):
+    s = logic.Snap(con)
     res = s.dashboard(f, to)
     res["expenses_by_type"] = res.get("expenses_by_type", [])
     res["attention_counts"] = {}
     for i in s.attention(None):
-        c = res["attention_counts"].setdefault(i["level"], 0)
-        res["attention_counts"][i["level"]] = c + 1
+        res["attention_counts"][i["level"]] = res["attention_counts"].get(i["level"], 0) + 1
     return res
+
+
+@route("GET", "/api/dashboard/projects")
+def api_dashboard_projects(con, user, body, q, h):
+    """Сводка руководителя по всем проектам — каждый проект отдельно."""
+    require_role(user, "director")
+    t = logic.get_today()
+    f = q.get("from", [t.replace(day=1).isoformat()])[0]
+    to = q.get("to", [t.isoformat()])[0]
+    out = []
+    for p in projects_list():
+        d = _dashboard_for(project_con(p["id"]), f, to)
+        out.append(dict(project_id=p["id"], project=p["name"], current=p["id"] == user.get("project_id"), **d))
+    return out
+
+
+# ---------- проекты ----------
+def _set_project(user, pid, h):
+    """Текущий проект сессии; запоминается у пользователя, чтобы после входа открыть его снова."""
+    CON.execute("UPDATE sessions SET project_id=? WHERE token=?", (pid, h.token))
+    CON.execute("UPDATE users SET last_project_id=? WHERE id=?", (pid, user["id"]))
+    CON.commit()
+
+@route("GET", "/api/projects")
+def api_projects(con, user, body, q, h):
+    return [dict(p, current=p["id"] == user.get("project_id")) for p in projects_list()]
+
+
+@route("POST", "/api/projects")
+def api_project_create(con, user, body, q, h):
+    """Новый проект создаёт только руководитель. Склады и настройки копируются из текущего проекта,
+    номенклатура с ценами и контрагенты — по желанию (copy_catalog)."""
+    require_role(user, "director")
+    name = (body.get("name") or "").strip()
+    need(name, "Укажите название проекта")
+    need(not row(CON, "SELECT 1 FROM projects WHERE name=?", (name,)), "Проект с таким названием уже есть")
+    need(CORE_PATH and CORE_PATH != ":memory:", "Для этой базы проекты недоступны")
+    cur = CON.execute("INSERT INTO projects(name, created_at, created_by) VALUES(?,?,?)", (name, now_ts(), user["id"]))
+    pid = cur.lastrowid
+    CON.commit()
+    try:
+        if os.path.exists(project_path(pid)):
+            os.remove(project_path(pid))  # остаток удалённого проекта с тем же номером
+        dst = project_con(pid)
+        src = con
+        dst.execute("DELETE FROM settings")
+        for r in rows(src, "SELECT key, value FROM settings"):
+            dst.execute("INSERT INTO settings(key, value) VALUES(?, ?)", (r["key"], r["value"]))
+        db.set_setting(dst, "docs_control_from", db.today_iso())
+        whs = rows(src, "SELECT name FROM warehouses ORDER BY id") or [{"name": n} for n in ("Склад 1", "Склад 2", "Склад 3")]
+        for w in whs:
+            dst.execute("INSERT INTO warehouses(name) VALUES(?)", (w["name"],))
+        if body.get("copy_catalog"):
+            for p in rows(src, "SELECT * FROM products ORDER BY id"):
+                dst.execute("INSERT INTO products(code, name, unit, grp, purchase_price, markup, min_stock) VALUES(?,?,?,?,?,?,?)",
+                            (p["code"], p["name"], p["unit"], p["grp"], p["purchase_price"], p["markup"], p["min_stock"]))
+            for c in rows(src, "SELECT * FROM counterparties ORDER BY id"):
+                dst.execute("INSERT INTO counterparties(name, type, deferral_days, contact, is_contractor) VALUES(?,?,?,?,?)",
+                            (c["name"], c["type"], c["deferral_days"], c["contact"], c["is_contractor"] or 0))
+        dst.commit()
+    except Exception:
+        PROJECT_CONS.pop(pid, None)
+        CON.execute("DELETE FROM projects WHERE id=?", (pid,))
+        CON.commit()
+        raise
+    _set_project(user, pid, h)
+    return {"id": pid}
+
+
+@route("PUT", r"/api/projects/(\d+)")
+def api_project_rename(con, user, body, q, h, pid):
+    require_role(user, "director")
+    name = (body.get("name") or "").strip()
+    need(name, "Укажите название проекта")
+    need(row(CON, "SELECT 1 FROM projects WHERE id=?", (pid,)), "Проект не найден")
+    need(not row(CON, "SELECT 1 FROM projects WHERE name=? AND id<>?", (name, pid)), "Проект с таким названием уже есть")
+    CON.execute("UPDATE projects SET name=? WHERE id=?", (name, pid))
+    CON.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/projects/(\d+)/switch")
+def api_project_switch(con, user, body, q, h, pid):
+    need(row(CON, "SELECT 1 FROM projects WHERE id=?", (pid,)), "Проект не найден")
+    _set_project(user, pid, h)
+    return {"ok": True}
 
 
 @route("GET", "/api/profit")
@@ -1635,7 +1776,6 @@ def api_alias(con, user, body, q, h):
             con.commit()
             return {"id": cur.lastrowid}
         if kind == "product":
-            need(user["role"] != "sales" or not c.get("purchase_price"), "Цену закупа задают снабжение и руководитель")
             cur = con.execute("INSERT INTO products(code, name, unit, purchase_price, markup) VALUES(?,?,?,?,?)",
                               (ext, c.get("name") or ext, c.get("unit") or "шт", float(c.get("purchase_price") or 0), float(c.get("markup") or 0)))
             con.commit()
@@ -1668,6 +1808,9 @@ def api_settings(con, user, body, q, h):
                 v = 1 if v in (1, True, "1", "true", "on") else 0
             elif k == "docs_control_from":
                 need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v or "")), "Укажите дату начала контроля документов")
+            elif k == "default_markup":
+                v = float(str(v or 0).replace(",", "."))
+                need(-100 < v <= 10000, "Наценка по умолчанию — от -100 до 10000 %")
             elif k.endswith("_prefix"):
                 v = str(v or "").strip()
                 need(v, "Префикс номера не может быть пустым")
@@ -1789,15 +1932,18 @@ def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
         if not mt:
             continue
         with LOCK:
+            con = CON
             try:
                 user = None
                 if auth:
-                    user = row(CON, "SELECT u.id, u.login, u.name, u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
-                               (ctx.token or "",))
+                    user = row(CON, "SELECT u.id, u.login, u.name, u.role, s.project_id FROM sessions s JOIN users u ON u.id=s.user_id"
+                               " WHERE s.token=?", (ctx.token or "",))
                     if not user:
                         return _json(401, {"error": "Требуется вход"})
+                    con = project_con(user["project_id"] or 1)
+                    user["project_id"] = 1 if con is CON else user["project_id"]
                 args = [int(g) for g in mt.groups()]
-                res = fn(CON, user, body, q, ctx, *args)
+                res = fn(con, user, body, q, ctx, *args)
                 cookie_out = ctx.set_cookie
                 if cookie_out and secure:
                     cookie_out += "; Secure"
@@ -1805,9 +1951,11 @@ def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
                     return 200, res.ctype, res.data, {"Content-Disposition": f'attachment; filename="{res.filename}"'}
                 return _json(200, res, {"Set-Cookie": cookie_out} if cookie_out else None)
             except ApiError as e:
+                con.rollback()
                 CON.rollback()
                 return _json(e.code, {"error": str(e)})
             except Exception as e:  # noqa: BLE001
+                con.rollback()
                 CON.rollback()
                 traceback.print_exc()
                 return _json(500, {"error": f"Внутренняя ошибка: {e}"})
@@ -1854,8 +2002,12 @@ class Handler(BaseHTTPRequestHandler):
 
 def open_db(path=None, password_file=None):
     """Открывает базу и выполняет начальную настройку (используется и WSGI)."""
-    global CON
-    CON = db.connect(path)
+    global CON, CORE_PATH
+    for c in PROJECT_CONS.values():
+        c.close()
+    PROJECT_CONS.clear()
+    CORE_PATH = os.path.abspath(path or db.DB_PATH) if path != ":memory:" else ":memory:"
+    CON = db.connect(CORE_PATH)
     db.init(CON, password_file=password_file)
     return CON
 
