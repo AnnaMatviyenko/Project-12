@@ -18,7 +18,11 @@ CREATE TABLE IF NOT EXISTS users(
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created TEXT);
 CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, created_at TEXT, created_by INTEGER);
 """
-CORE_MIGRATIONS = [("sessions", "project_id", "INTEGER"), ("users", "last_project_id", "INTEGER")]
+CORE_MIGRATIONS = [("sessions", "project_id", "INTEGER"), ("users", "last_project_id", "INTEGER"),
+                   ("sessions", "impersonator_id", "INTEGER"),   # руководитель, вошедший в аккаунт менеджера
+                   ("users", "perms", "TEXT"),                   # JSON-список прав; пусто — все права
+                   ("users", "projects", "TEXT"),                # JSON-список доступных проектов; пусто — все
+                   ("users", "deleted_at", "TEXT")]
 MAIN_PROJECT_NAME = "Основной проект"
 
 SCHEMA = """
@@ -85,6 +89,11 @@ CREATE INDEX IF NOT EXISTS ix_hist ON history(entity, entity_id);
 
 # Таблицы доработок (ТЗ Project2): создаются и в новых, и в существующих базах.
 NEW_TABLES = """
+CREATE TABLE IF NOT EXISTS inventories(
+  id INTEGER PRIMARY KEY, number TEXT, warehouse_id INTEGER NOT NULL, date TEXT NOT NULL, at TEXT NOT NULL,
+  user_id INTEGER, comment TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS inventory_lines(
+  id INTEGER PRIMARY KEY, inventory_id INTEGER NOT NULL, product_id INTEGER NOT NULL, qty_before REAL, qty REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS stock_snap(warehouse_id INTEGER PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS transfers(
   id INTEGER PRIMARY KEY, number TEXT UNIQUE NOT NULL, date TEXT NOT NULL,
@@ -126,6 +135,7 @@ MIGRATIONS = [
     ("specs", "original_date", "TEXT"),
     ("transfers", "received_at", "TEXT"),
     ("counterparties", "is_contractor", "INTEGER DEFAULT 0"),
+    ("history", "by_user_id", "INTEGER"),          # руководитель, действовавший от имени менеджера
 ]
 
 DEFAULT_SETTINGS = {
@@ -144,7 +154,8 @@ DEFAULT_SETTINGS = {
     "transfer_prefix": "ПМ-",
     "shipment_prefix": "ОТ-",
     "receipt_prefix": "ПР-",
-    "product_prefix": "Т-",             # код новой позиции, если менеджер его не указал
+    "product_prefix": "Т-",
+    "inventory_prefix": "ИНВ-",             # код новой позиции, если менеджер его не указал
     "default_markup": 0,                # наценка по умолчанию для новых позиций, %
 }
 
@@ -178,7 +189,8 @@ def today_iso():
 
 def now_ts():
     """Метка времени «сегодня + текущее время» (APP_TODAY учитывается для тестов)."""
-    return today_iso() + "T" + datetime.now().strftime("%H:%M:%S")
+    # с долями секунды: порядок «документ внесён до / после загрузки остатков» однозначен даже в пределах одной секунды
+    return today_iso() + "T" + datetime.now().strftime("%H:%M:%S.%f")
 
 
 def migrate(con):
