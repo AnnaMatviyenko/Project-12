@@ -46,9 +46,9 @@ def now():
 def log_history(con, user, entity, eid, field, old, new):
     if str(old) == str(new):
         return
-    con.execute("INSERT INTO history(at, user_id, entity, entity_id, field, old, new) VALUES(?,?,?,?,?,?,?)",
+    con.execute("INSERT INTO history(at, user_id, entity, entity_id, field, old, new, by_user_id) VALUES(?,?,?,?,?,?,?,?)",
                 (now(), user["id"] if user else None, entity, eid, field, "" if old is None else str(old),
-                 "" if new is None else str(new)))
+                 "" if new is None else str(new), (user or {}).get("impersonator_id")))
 
 
 def need(cond, msg):
@@ -107,15 +107,61 @@ def projects_list():
     return rows(CON, "SELECT id, name, created_at FROM projects ORDER BY id")
 
 
+def _projects_for(user):
+    allowed = user_projects(user)
+    return [p for p in projects_list() if allowed is None or p["id"] in allowed]
+
+
 # ===================== ROUTES =====================
 ROUTES = []
 
 
-def route(method, pattern, auth=True):
+def route(method, pattern, auth=True, perm=None):
+    """perm — право доступа (PERMS), без которого менеджер не может вызвать этот запрос; у руководителя есть все права."""
     def deco(fn):
-        ROUTES.append((method, re.compile("^" + pattern + "$"), fn, auth))
+        ROUTES.append((method, re.compile("^" + pattern + "$"), fn, auth, perm))
         return fn
     return deco
+
+
+# Права доступа менеджеров. Руководитель (role=director) имеет все права всегда.
+PERMS = {
+    "catalog": "Заводить и менять товары, контрагентов (поставщиков, заказчиков, подрядчиков) и склады",
+    "prices": "Вносить и менять цены закупа и продажи",
+    "inventory": "Вносить фактические остатки по инвентаризации",
+    "import": "Импорт из 1С и перенос данных",
+    "money": "Вносить и менять оплаты и расходы",
+    "profit": "Видеть сводку руководителя и прибыль",
+    "export": "Выгружать все данные в Excel",
+}
+
+
+def user_perms(u):
+    """Набор прав пользователя. Пустое значение в базе — все права (как было до появления настроек прав)."""
+    if u.get("role") == "director":
+        return set(PERMS)
+    raw = u.get("perms")
+    if raw in (None, ""):
+        return set(PERMS)
+    try:
+        return set(json.loads(raw)) & set(PERMS)
+    except ValueError:
+        return set()
+
+
+def user_projects(u):
+    """Список id доступных проектов или None — все проекты."""
+    if u.get("role") == "director" or u.get("projects") in (None, ""):
+        return None
+    try:
+        return [int(x) for x in json.loads(u["projects"])]
+    except (ValueError, TypeError):
+        return []
+
+
+def require_perm(user, perm):
+    if perm not in user_perms(user):
+        raise ApiError(f"Нет права: {PERMS[perm].lower()}. Обратитесь к руководителю.", 403)
 
 
 # ---------- auth ----------
@@ -130,7 +176,7 @@ def api_login(con, user, body, q, h):
     fails = [x for x in FAILED_LOGINS.get(login.lower(), []) if t - x < FAIL_WINDOW]
     if len(fails) >= MAX_FAILS:
         raise ApiError("Слишком много неудачных попыток. Попробуйте через 15 минут.", 429)
-    u = row(con, "SELECT * FROM users WHERE login=?", (login,))
+    u = row(CON, "SELECT * FROM users WHERE login=? AND deleted_at IS NULL", (login,))
     if not u or db.hash_pw(body.get("password") or "", u["salt"]) != u["pw_hash"]:
         FAILED_LOGINS[login.lower()] = fails + [t]
         raise ApiError("Неверный логин или пароль", 401)
@@ -151,13 +197,25 @@ def api_logout(con, user, body, q, h):
     return {"ok": True}
 
 
+def user_out(user):
+    """Пользователь для интерфейса: права списком, без служебных полей."""
+    out = {k: user[k] for k in ("id", "login", "name", "role") if k in user}
+    out["perms"] = sorted(user_perms(user))
+    out["project_id"] = user.get("project_id")
+    if user.get("impersonator_id"):
+        imp = row(CON, "SELECT name FROM users WHERE id=?", (user["impersonator_id"],))
+        out["impersonator"] = imp["name"] if imp else "руководитель"
+    return out
+
+
 @route("GET", "/api/me")
 def api_me(con, user, body, q, h):
-    return user
+    return user_out(user)
 
 
 @route("POST", "/api/password")
 def api_password(con, user, body, q, h):
+    need(not user.get("impersonator_id"), "В чужом аккаунте пароль не меняется — задайте его в «Настройках → Пользователи»")
     u = row(con, "SELECT * FROM users WHERE id=?", (user["id"],))
     need(db.hash_pw(body.get("old") or "", u["salt"]) == u["pw_hash"], "Текущий пароль указан неверно")
     new = body.get("new") or ""
@@ -174,10 +232,11 @@ def api_meta(con, user, body, q, h):
     snap_today = logic.get_today()
     last = {k: (row(con, "SELECT MAX(at) AS at FROM imports WHERE kind=?", (k,)) or {}).get("at")
             for k in ("stock", "sales", "receipts", "payments")}
-    projects = projects_list()
+    projects = _projects_for(user)
     return dict(
         today=snap_today.isoformat(),
-        user=user,
+        user=user_out(user),
+        perm_labels=PERMS,
         projects=projects,
         project=next((p for p in projects if p["id"] == user.get("project_id")), projects[0] if projects else None),
         order_statuses=logic.ORDER_STATUSES, order_manual=logic.ORDER_MANUAL,
@@ -187,7 +246,7 @@ def api_meta(con, user, body, q, h):
         warehouses=rows(con, "SELECT * FROM warehouses ORDER BY name"),
         products=rows(con, "SELECT * FROM products ORDER BY name"),
         counterparties=rows(con, "SELECT * FROM counterparties ORDER BY name"),
-        users=rows(con, "SELECT id, login, name, role FROM users ORDER BY id"),
+        users=_users_out(user),
         specs=rows(con, "SELECT id, kind, counterparty_id, number, status, valid_until FROM specs ORDER BY date DESC, id DESC"),
         settings=db.get_settings(con),
         last_import=last,
@@ -240,9 +299,11 @@ def _product_vals(body, con=None):
                 markup=markup, min_stock=float(body.get("min_stock") or 0))
 
 
-@route("POST", "/api/products")
+@route("POST", "/api/products", perm="catalog")
 def api_product_create(con, user, body, q, h):
     v = _product_vals(body, con)
+    if v["purchase_price"] or v["markup"]:
+        require_perm(user, "prices")
     need(not row(con, "SELECT id FROM products WHERE code=?", (v["code"],)), "Позиция с таким кодом уже есть")
     cur = con.execute("INSERT INTO products(code, name, unit, grp, purchase_price, markup, min_stock)"
                       " VALUES(:code,:name,:unit,:grp,:purchase_price,:markup,:min_stock)", v)
@@ -251,11 +312,13 @@ def api_product_create(con, user, body, q, h):
     return {"id": cur.lastrowid}
 
 
-@route("PUT", r"/api/products/(\d+)")
+@route("PUT", r"/api/products/(\d+)", perm="catalog")
 def api_product_update(con, user, body, q, h, pid):
     old = row(con, "SELECT * FROM products WHERE id=?", (pid,))
     need(old, "Позиция не найдена")
     v = _product_vals(dict(body, code=body.get("code") or old["code"]), con)
+    if abs(v["purchase_price"] - old["purchase_price"]) > 1e-6 or abs(v["markup"] - old["markup"]) > 1e-4:
+        require_perm(user, "prices")
     dup = row(con, "SELECT id FROM products WHERE code=? AND id<>?", (v["code"], pid))
     need(not dup, "Позиция с таким кодом уже есть")
     log_history(con, user, "product", pid, "purchase_price", old["purchase_price"], v["purchase_price"])
@@ -267,7 +330,7 @@ def api_product_update(con, user, body, q, h, pid):
     return {"ok": True}
 
 
-@route("DELETE", r"/api/products/(\d+)")
+@route("DELETE", r"/api/products/(\d+)", perm="catalog")
 def api_product_delete(con, user, body, q, h, pid):
     for t in ("order_lines", "po_lines", "shipment_lines", "receipt_lines", "transfer_lines"):
         need(not row(con, f"SELECT 1 FROM {t} WHERE product_id=? LIMIT 1", (pid,)), "Позиция используется в документах — удалить нельзя")
@@ -289,7 +352,7 @@ def _cp_vals(body):
                 contact=(body.get("contact") or "").strip(), is_contractor=1 if body.get("is_contractor") else 0)
 
 
-@route("POST", "/api/counterparties")
+@route("POST", "/api/counterparties", perm="catalog")
 def api_cp_create(con, user, body, q, h):
     v = _cp_vals(body)
     need(not row(con, "SELECT id FROM counterparties WHERE name=?", (v["name"],)), "Контрагент с таким наименованием уже есть")
@@ -300,7 +363,7 @@ def api_cp_create(con, user, body, q, h):
     return {"id": cur.lastrowid}
 
 
-@route("PUT", r"/api/counterparties/(\d+)")
+@route("PUT", r"/api/counterparties/(\d+)", perm="catalog")
 def api_cp_update(con, user, body, q, h, cid):
     v = _cp_vals(body)
     old = row(con, "SELECT * FROM counterparties WHERE id=?", (cid,))
@@ -313,7 +376,7 @@ def api_cp_update(con, user, body, q, h, cid):
     return {"ok": True}
 
 
-@route("DELETE", r"/api/counterparties/(\d+)")
+@route("DELETE", r"/api/counterparties/(\d+)", perm="catalog")
 def api_cp_delete(con, user, body, q, h, cid):
     for t, c in (("orders", "customer_id"), ("orders", "contractor_id"), ("purchase_orders", "supplier_id"), ("shipments", "counterparty_id"),
                  ("receipts", "counterparty_id"), ("payments", "counterparty_id"), ("specs", "counterparty_id")):
@@ -328,7 +391,7 @@ def api_whs(con, user, body, q, h):
     return rows(con, "SELECT * FROM warehouses ORDER BY name")
 
 
-@route("POST", "/api/warehouses")
+@route("POST", "/api/warehouses", perm="catalog")
 def api_wh_create(con, user, body, q, h):
     name = (body.get("name") or "").strip()
     need(name, "Укажите наименование склада")
@@ -337,7 +400,7 @@ def api_wh_create(con, user, body, q, h):
     return {"id": cur.lastrowid}
 
 
-@route("PUT", r"/api/warehouses/(\d+)")
+@route("PUT", r"/api/warehouses/(\d+)", perm="catalog")
 def api_wh_update(con, user, body, q, h, wid):
     name = (body.get("name") or "").strip()
     need(name, "Укажите наименование склада")
@@ -843,7 +906,7 @@ def api_receipt_link(con, user, body, q, h, rid):
     return {"ok": True}
 
 
-@route("POST", r"/api/receipts/(\d+)/update-prices")
+@route("POST", r"/api/receipts/(\d+)/update-prices", perm="prices")
 def api_receipt_prices(con, user, body, q, h, rid):
     n = 0
     for l in rows(con, "SELECT * FROM receipt_lines WHERE receipt_id=?", (rid,)):
@@ -1272,7 +1335,7 @@ def api_expenses(con, user, body, q, h):
                 profit_calc=dash["profit_calc"], profit_after=dash["profit_after"], period=dict(date_from=f, date_to=t))
 
 
-@route("POST", "/api/expenses")
+@route("POST", "/api/expenses", perm="money")
 def api_expense_create(con, user, body, q, h):
     v = _expense_vals(body, logic.Snap(con))
     v.update(created_by=user["id"], created_at=now_ts())
@@ -1282,7 +1345,7 @@ def api_expense_create(con, user, body, q, h):
     return {"id": cur.lastrowid}
 
 
-@route("PUT", r"/api/expenses/(\d+)")
+@route("PUT", r"/api/expenses/(\d+)", perm="money")
 def api_expense_update(con, user, body, q, h, eid):
     old = row(con, "SELECT * FROM expenses WHERE id=?", (eid,))
     need(old, "Расход не найден")
@@ -1294,7 +1357,7 @@ def api_expense_update(con, user, body, q, h, eid):
     return {"ok": True}
 
 
-@route("DELETE", r"/api/expenses/(\d+)")
+@route("DELETE", r"/api/expenses/(\d+)", perm="money")
 def api_expense_delete(con, user, body, q, h, eid):
     old = row(con, "SELECT * FROM expenses WHERE id=?", (eid,))
     need(old, "Расход не найден (расходы из перемещений меняются в самом перемещении)")
@@ -1304,7 +1367,113 @@ def api_expense_delete(con, user, body, q, h, eid):
     return {"ok": True}
 
 
+# ---------- инвентаризация: фактические остатки вручную ----------
+@route("GET", r"/api/inventory/(\d+)")
+def api_inventory_form(con, user, body, q, h, wid):
+    """Текущие остатки склада по учёту — основа для ввода фактических."""
+    s = logic.Snap(con)
+    need(wid in s.warehouses, "Склад не найден")
+    out = []
+    for p in sorted(s.products.values(), key=lambda x: x["name"]):
+        out.append(dict(product_id=p["id"], code=p["code"], name=p["name"], unit=p["unit"], grp=p["grp"],
+                        qty=round(s.on_hand.get((wid, p["id"]), 0.0), 3)))
+    return dict(warehouse_id=wid, warehouse=s.warehouses[wid]["name"], snap_at=s.snap_at.get(wid), lines=out)
+
+
+@route("GET", "/api/inventories")
+def api_inventories(con, user, body, q, h):
+    s = logic.Snap(con)
+    out = []
+    for i in rows(con, "SELECT * FROM inventories ORDER BY id DESC"):
+        ls = rows(con, "SELECT * FROM inventory_lines WHERE inventory_id=?", (i["id"],))
+        out.append(dict(i, warehouse=s.warehouses.get(i["warehouse_id"], {}).get("name"),
+                        user=s.users.get(i["user_id"], {}).get("name"), lines_count=len(ls),
+                        changed=sum(1 for l in ls if abs(l["qty"] - (l["qty_before"] or 0)) > logic.EPS)))
+    return out
+
+
+@route("GET", r"/api/inventories/(\d+)")
+def api_inventory_get(con, user, body, q, h, iid):
+    s = logic.Snap(con)
+    i = row(con, "SELECT * FROM inventories WHERE id=?", (iid,))
+    need(i, "Инвентаризация не найдена")
+    i["warehouse"] = s.warehouses.get(i["warehouse_id"], {}).get("name")
+    i["user"] = s.users.get(i["user_id"], {}).get("name")
+    i["lines"] = [dict(l, code=s.products.get(l["product_id"], {}).get("code"), name=s.products.get(l["product_id"], {}).get("name"),
+                       unit=s.products.get(l["product_id"], {}).get("unit"), diff=round(l["qty"] - (l["qty_before"] or 0), 3))
+                  for l in rows(con, "SELECT * FROM inventory_lines WHERE inventory_id=? ORDER BY id", (iid,))]
+    return i
+
+
+@route("POST", "/api/inventories", perm="inventory")
+def api_inventory_create(con, user, body, q, h):
+    """Фактические остатки склада по итогам инвентаризации. Позиции, которых нет в списке, остаются как по учёту.
+    Становится новой точкой отсчёта остатков склада (как загрузка остатков из 1С): документы, внесённые позже, учитываются сверху."""
+    s = logic.Snap(con)
+    wid = int(body.get("warehouse_id") or 0)
+    need(wid in s.warehouses, "Выберите склад")
+    lines = {}
+    for l in body.get("lines") or []:
+        pid = int(l.get("product_id") or 0)
+        need(pid in s.products, "Позиция не найдена")
+        qv = float(l.get("qty") if l.get("qty") not in (None, "") else 0)
+        need(qv >= 0, f"Фактический остаток не может быть отрицательным: {s.products[pid]['name']}")
+        lines[pid] = qv
+    need(lines, "Внесите фактические остатки хотя бы по одной позиции")
+    at = now_ts()
+    current = {pid: s.on_hand.get((wid, pid), 0.0) for pid in s.products}
+    final = dict(current)
+    final.update(lines)
+    number = next_number(con, "inventories", db.get_settings(con).get("inventory_prefix") or "ИНВ-", only_prefix=True)
+    cur = con.execute("INSERT INTO inventories(number, warehouse_id, date, at, user_id, comment) VALUES(?,?,?,?,?,?)",
+                      (number, wid, at[:10], at, user["id"], (body.get("comment") or "").strip()))
+    iid = cur.lastrowid
+    for pid, qv in lines.items():
+        con.execute("INSERT INTO inventory_lines(inventory_id, product_id, qty_before, qty) VALUES(?,?,?,?)",
+                    (iid, pid, round(current.get(pid, 0.0), 3), qv))
+    con.execute("DELETE FROM stock WHERE warehouse_id=?", (wid,))
+    for pid, qv in final.items():
+        if abs(qv) > logic.EPS:
+            con.execute("INSERT INTO stock(warehouse_id, product_id, qty) VALUES(?,?,?)", (wid, pid, round(qv, 3)))
+    con.execute("INSERT INTO stock_snap(warehouse_id, at) VALUES(?,?) ON CONFLICT(warehouse_id) DO UPDATE SET at=excluded.at", (wid, at))
+    changed = sum(1 for pid, qv in lines.items() if abs(qv - current.get(pid, 0.0)) > logic.EPS)
+    con.execute("INSERT INTO imports(kind, at, user_id, filename, stats) VALUES('stock', ?, ?, ?, ?)",
+                (at, user["id"], f"Инвентаризация {number} ({s.warehouses[wid]['name']})",
+                 json.dumps({"applied": len(lines), "changed": changed, "manual": 1}, ensure_ascii=False)))
+    log_history(con, user, "inventory", iid, "created", "", f"{number}, {s.warehouses[wid]['name']}: {len(lines)} поз., изменено {changed}")
+    auto = logic.auto_cover(con, user["id"], {wid})
+    con.commit()
+    return {"id": iid, "number": number, "changed": changed, "auto_reserved": len(auto)}
+
+
 # ---------- выгрузка всех данных в Excel (ТЗ §10) ----------
+def shipped_by_warehouse(s, ships):
+    """Сколько какого товара отгружено с каждого склада: количество, сумма, число отгрузок, первая и последняя дата.
+    После каждого склада — строка «Итого по складу»."""
+    agg = {}
+    for x in ships:
+        for l in x["lines"]:
+            k = (x["warehouse_id"], l["product_id"])
+            a = agg.setdefault(k, dict(qty=0.0, amount=0.0, docs=set(), first=x["doc_date"], last=x["doc_date"]))
+            a["qty"] += l["qty"] or 0
+            a["amount"] += l["amount"] or 0
+            a["docs"].add(x["id"])
+            a["first"], a["last"] = min(a["first"], x["doc_date"]), max(a["last"], x["doc_date"])
+    head = ["Склад", "Код", "Позиция", "Ед.", "Отгружено, кол-во", "Сумма, ₸", "Отгрузок", "Первая отгрузка", "Последняя отгрузка"]
+    out = []
+    whname = lambda w: s.warehouses.get(w, {}).get("name", "")
+    for w in sorted({k[0] for k in agg}, key=whname):
+        items = sorted(((p, a) for (ww, p), a in agg.items() if ww == w), key=lambda t: s.products.get(t[0], {}).get("name", ""))
+        for p, a in items:
+            pp = s.products.get(p, {})
+            out.append([whname(w), pp.get("code", ""), pp.get("name", ""), pp.get("unit", ""), round(a["qty"], 3),
+                        round(a["amount"], 2), len(a["docs"]), logic.fmt(a["first"]), logic.fmt(a["last"])])
+        out.append([f"Итого по складу {whname(w)}", "", "", "", round(sum(a["qty"] for _, a in items), 3),
+                    round(sum(a["amount"] for _, a in items), 2), len({d for _, a in items for d in a["docs"]}), "", ""])
+    return head, out
+
+
+
 def export_sheets(con):
     """Листы выгрузки: (название, заголовки, строки). Пароли, соли и сессии не выгружаются."""
     s = logic.Snap(con)
@@ -1321,8 +1490,14 @@ def export_sheets(con):
     types = {"customer": "Заказчик", "supplier": "Поставщик", "both": "Заказчик и поставщик"}
     sheets.append(("Контрагенты", ["Наименование", "Тип", "Отсрочка, дн.", "Контакт"],
                    [[c["name"], types.get(c["type"], c["type"]), c["deferral_days"], c["contact"]] for c in s.cps.values()]))
-    sheets.append(("Склады", ["Склад", "Последняя загрузка остатков 1С"],
-                   [[w["name"], (s.snap_at.get(w["id"]) or "").replace("T", " ")] for w in s.warehouses.values()]))
+    sheets.append(("Инвентаризации", ["Номер", "Дата и время", "Склад", "Кто", "Код", "Позиция", "Было по учёту", "Факт", "Разница", "Комментарий"],
+                   [[i["number"], (i["at"] or "")[:19].replace("T", " "), wh(i["warehouse_id"]), s.users.get(i["user_id"], {}).get("name", ""),
+                     s.products.get(l["product_id"], {}).get("code", ""), pr(l["product_id"]), l["qty_before"], l["qty"],
+                     round(l["qty"] - (l["qty_before"] or 0), 3), i["comment"] or ""]
+                    for i in rows(con, "SELECT * FROM inventories ORDER BY id")
+                    for l in rows(con, "SELECT * FROM inventory_lines WHERE inventory_id=? ORDER BY id", (i["id"],))]))
+    sheets.append(("Склады", ["Склад", "Остатки обновлены (инвентаризация или 1С)"],
+                   [[w["name"], (s.snap_at.get(w["id"]) or "")[:19].replace("T", " ")] for w in s.warehouses.values()]))
     df, dt = s.default_period()
     rows_ = []
     for r in s.stock_table(df, dt):
@@ -1375,9 +1550,12 @@ def export_sheets(con):
                      f(x.get("esf_date")) if x.get("esf_date") else "", f(x["esf_due"]),
                      "все" if x["docs_complete"] else "нет: " + ", ".join(x["docs_missing"]), x["amount"], f(x["due_date"]),
                      x["paid"], x["debt"]] for x in ships]))
-    sheets.append(("Строки отгрузок", ["Отгрузка", "Дата", "Позиция", "Количество", "Цена, ₸", "Сумма, ₸", "Себестоимость 1С, ₸"],
-                   [[x["doc_no"], f(x["doc_date"]), pr(l["product_id"]), l["qty"], l["price"], l["amount"],
+    sheets.append(("Строки отгрузок", ["Отгрузка", "Дата", "Склад", "Заказчик", "Код", "Позиция", "Количество", "Цена, ₸", "Сумма, ₸",
+                                       "Себестоимость 1С, ₸"],
+                   [[x["doc_no"], f(x["doc_date"]), wh(x["warehouse_id"]), cp(x["counterparty_id"]),
+                     s.products.get(l["product_id"], {}).get("code", ""), pr(l["product_id"]), l["qty"], l["price"], l["amount"],
                      l["cost"] if l["cost"] is not None else ""] for x in ships for l in x["lines"]]))
+    sheets.append(("Отгрузки по складам", *shipped_by_warehouse(s, ships)))
     pos = sorted(s.pos.values(), key=lambda p: (p["date"], p["id"]))
     sheets.append(("Заказы поставщикам", ["Номер", "Дата", "Поставщик", "Склад", "Ожидается", "Статус", "Предоплата, ₸",
                                          "Дата предоплаты", "Сумма, ₸", "Заказано", "Получено", "Осталось", "Опаздывает"],
@@ -1431,11 +1609,11 @@ def export_sheets(con):
                     for i in s.attention(None)]))
     sheets.append(("История изменений", ["Когда", "Пользователь", "Объект", "ID", "Поле", "Было", "Стало"],
                    [[(r["at"] or "").replace("T", " "), r["user"] or "", r["entity"], r["entity_id"], r["field"], r["old"], r["new"]]
-                    for r in rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id ORDER BY h.id")]))
+                    for r in rows(con, HIST_SQL + " ORDER BY h.id")]))
     return sheets
 
 
-@route("GET", r"/api/export\.xlsx")
+@route("GET", r"/api/export\.xlsx", perm="export")
 def api_export(con, user, body, q, h):
     data = xlsx_writer.write(export_sheets(con))
     return Binary(data, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1494,7 +1672,7 @@ def api_payment_targets(con, user, body, q, h):
     return out
 
 
-@route("POST", "/api/payments")
+@route("POST", "/api/payments", perm="money")
 def api_payment_create(con, user, body, q, h):
     need(body.get("date"), "Укажите дату")
     need(body.get("counterparty_id"), "Укажите контрагента")
@@ -1511,7 +1689,7 @@ def api_payment_create(con, user, body, q, h):
     return {"id": cur.lastrowid}
 
 
-@route("PUT", r"/api/payments/(\d+)")
+@route("PUT", r"/api/payments/(\d+)", perm="money")
 def api_payment_update(con, user, body, q, h, pid):
     p = row(con, "SELECT * FROM payments WHERE id=?", (pid,))
     need(p, "Оплата не найдена")
@@ -1523,7 +1701,7 @@ def api_payment_update(con, user, body, q, h, pid):
     return {"ok": True}
 
 
-@route("DELETE", r"/api/payments/(\d+)")
+@route("DELETE", r"/api/payments/(\d+)", perm="money")
 def api_payment_delete(con, user, body, q, h, pid):
     p = row(con, "SELECT * FROM payments WHERE id=?", (pid,))
     need(p, "Оплата не найдена")
@@ -1599,7 +1777,7 @@ def api_attention(con, user, body, q, h):
     return s.attention(role if role != "all" else None)
 
 
-@route("GET", "/api/dashboard")
+@route("GET", "/api/dashboard", perm="profit")
 def api_dashboard(con, user, body, q, h):
     s = logic.Snap(con)
     t = s.today
@@ -1636,12 +1814,13 @@ def api_dashboard_projects(con, user, body, q, h):
 def _set_project(user, pid, h):
     """Текущий проект сессии; запоминается у пользователя, чтобы после входа открыть его снова."""
     CON.execute("UPDATE sessions SET project_id=? WHERE token=?", (pid, h.token))
-    CON.execute("UPDATE users SET last_project_id=? WHERE id=?", (pid, user["id"]))
+    if not user.get("impersonator_id"):
+        CON.execute("UPDATE users SET last_project_id=? WHERE id=?", (pid, user["id"]))
     CON.commit()
 
 @route("GET", "/api/projects")
 def api_projects(con, user, body, q, h):
-    return [dict(p, current=p["id"] == user.get("project_id")) for p in projects_list()]
+    return [dict(p, current=p["id"] == user.get("project_id")) for p in _projects_for(user)]
 
 
 @route("POST", "/api/projects")
@@ -1699,12 +1878,12 @@ def api_project_rename(con, user, body, q, h, pid):
 
 @route("POST", r"/api/projects/(\d+)/switch")
 def api_project_switch(con, user, body, q, h, pid):
-    need(row(CON, "SELECT 1 FROM projects WHERE id=?", (pid,)), "Проект не найден")
+    need(any(p["id"] == pid for p in _projects_for(user)), "Проект не найден или нет доступа")
     _set_project(user, pid, h)
     return {"ok": True}
 
 
-@route("GET", "/api/profit")
+@route("GET", "/api/profit", perm="profit")
 def api_profit(con, user, body, q, h):
     s = logic.Snap(con)
     f, to = q.get("from", ["0000"])[0], q.get("to", ["9999"])[0]
@@ -1734,7 +1913,7 @@ def api_import_info(con, user, body, q, h):
     )
 
 
-@route("POST", "/api/import/preview")
+@route("POST", "/api/import/preview", perm="import")
 def api_import_preview(con, user, body, q, h):
     data = base64.b64decode(body["data"].split(",")[-1]) if body.get("data") else b""
     try:
@@ -1743,7 +1922,7 @@ def api_import_preview(con, user, body, q, h):
         raise ApiError(f"Не удалось прочитать файл: {e}")
 
 
-@route("POST", "/api/import/apply")
+@route("POST", "/api/import/apply", perm="import")
 def api_import_apply(con, user, body, q, h):
     try:
         return importer.apply(con, body.get("token"), user["id"])
@@ -1759,7 +1938,7 @@ def api_import_template(con, user, body, q, h):
     return {"ok": True}
 
 
-@route("POST", "/api/aliases")
+@route("POST", "/api/aliases", perm="import")
 def api_alias(con, user, body, q, h):
     kind, ext = body.get("kind"), (body.get("ext") or "").strip()
     need(kind in ("product", "warehouse", "counterparty") and ext, "Неверные параметры привязки")
@@ -1787,7 +1966,7 @@ def api_alias(con, user, body, q, h):
     return {"ok": True}
 
 
-@route("DELETE", "/api/aliases")
+@route("DELETE", "/api/aliases", perm="import")
 def api_alias_delete(con, user, body, q, h):
     con.execute("DELETE FROM aliases WHERE kind=? AND ext=?", (q.get("kind", [""])[0], q.get("ext", [""])[0]))
     con.commit()
@@ -1819,9 +1998,41 @@ def api_settings(con, user, body, q, h):
     return {"ok": True}
 
 
+def _users_out(user):
+    """Список пользователей. Руководителю — с правами и проектами, остальным — только имена."""
+    out = []
+    for u in rows(CON, "SELECT id, login, name, role, perms, projects FROM users WHERE deleted_at IS NULL ORDER BY id"):
+        x = {k: u[k] for k in ("id", "login", "name", "role")}
+        if user.get("role") == "director":
+            x["perms"] = sorted(user_perms(u))
+            x["projects"] = user_projects(u)
+        out.append(x)
+    return out
+
+
 @route("GET", "/api/users")
 def api_users(con, user, body, q, h):
-    return rows(con, "SELECT id, login, name, role FROM users ORDER BY id")
+    return _users_out(user)
+
+
+def _user_access(body, role):
+    """Права и проекты из формы руководителя. None — значение не передано."""
+    perms = projects = None
+    if "perms" in body:
+        need(isinstance(body["perms"], list), "Права — списком")
+        bad = set(body["perms"]) - set(PERMS)
+        need(not bad, "Неизвестные права: " + ", ".join(sorted(bad)))
+        perms = json.dumps(sorted(set(body["perms"])))
+    if "projects" in body:
+        if body["projects"] is None:
+            projects = ""
+        else:
+            ids = {p["id"] for p in projects_list()}
+            sel = [int(x) for x in body["projects"]]
+            need(sel, "Отметьте хотя бы один проект")
+            need(set(sel) <= ids, "Проект не найден")
+            projects = json.dumps(sorted(set(sel)))
+    return perms, projects
 
 
 @route("POST", "/api/users")
@@ -1829,49 +2040,107 @@ def api_user_create(con, user, body, q, h):
     require_role(user, "director")
     login = (body.get("login") or "").strip()
     need(re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", login or ""), "Логин: 3–32 латинских буквы, цифры, точка, дефис или подчёркивание")
-    need(not row(con, "SELECT 1 FROM users WHERE login=?", (login,)), "Пользователь с таким логином уже есть")
+    need(not row(CON, "SELECT 1 FROM users WHERE lower(login)=lower(?)", (login,)), "Пользователь с таким логином уже есть")
     need(body.get("role") in ("sales", "supply", "director"), "Укажите роль")
     pw = body.get("password") or ""
     need(len(pw) >= 6, "Пароль должен быть не короче 6 символов")
+    perms, projects = _user_access(body, body["role"])
     salt = secrets.token_hex(8)
-    cur = con.execute("INSERT INTO users(login, name, role, pw_hash, salt) VALUES(?,?,?,?,?)",
-                      (login, (body.get("name") or login).strip(), body["role"], db.hash_pw(pw, salt), salt))
-    con.commit()
+    cur = CON.execute("INSERT INTO users(login, name, role, pw_hash, salt, perms, projects) VALUES(?,?,?,?,?,?,?)",
+                      (login, (body.get("name") or login).strip(), body["role"], db.hash_pw(pw, salt), salt, perms, projects or None))
+    CON.commit()
     return {"id": cur.lastrowid}
 
 
 @route("DELETE", r"/api/users/(\d+)")
 def api_user_delete(con, user, body, q, h, uid):
+    """Удаление: доступ закрывается сразу, имя остаётся в истории и документах; логин освобождается."""
     require_role(user, "director")
-    need(uid != user["id"], "Нельзя удалить самого себя")
-    con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-    con.execute("DELETE FROM users WHERE id=?", (uid,))
-    con.commit()
+    need(uid != user["id"] and uid != user.get("impersonator_id"), "Нельзя удалить самого себя")
+    u = row(CON, "SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,))
+    need(u, "Пользователь не найден")
+    if u["role"] == "director":
+        need(row(CON, "SELECT COUNT(*) AS n FROM users WHERE role='director' AND deleted_at IS NULL")["n"] > 1,
+             "Нельзя удалить последнего руководителя")
+    CON.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    CON.execute("UPDATE users SET deleted_at=?, login=?, name=? WHERE id=?",
+                (now(), f"{u['login']}#удалён{uid}", f"{u['name']} (удалён)", uid))
+    CON.commit()
     return {"ok": True}
 
 
 @route("PUT", r"/api/users/(\d+)")
 def api_user_update(con, user, body, q, h, uid):
     require_role(user, "director")
+    u = row(CON, "SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,))
+    need(u, "Пользователь не найден")
     if body.get("name"):
-        con.execute("UPDATE users SET name=? WHERE id=?", (body["name"].strip(), uid))
+        CON.execute("UPDATE users SET name=? WHERE id=?", (body["name"].strip(), uid))
+    if body.get("login") and body["login"].strip() != u["login"]:
+        login = body["login"].strip()
+        need(re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", login), "Логин: 3–32 латинских буквы, цифры, точка, дефис или подчёркивание")
+        need(not row(CON, "SELECT 1 FROM users WHERE lower(login)=lower(?) AND id<>?", (login, uid)), "Пользователь с таким логином уже есть")
+        CON.execute("UPDATE users SET login=? WHERE id=?", (login, uid))
     if body.get("role"):
         need(body["role"] in ("sales", "supply", "director"), "Неверная роль")
         if uid == user["id"] and body["role"] != "director":
             raise ApiError("Нельзя снять с себя роль руководителя")
-        con.execute("UPDATE users SET role=? WHERE id=?", (body["role"], uid))
+        CON.execute("UPDATE users SET role=? WHERE id=?", (body["role"], uid))
+    perms, projects = _user_access(body, body.get("role") or u["role"])
+    if perms is not None:
+        CON.execute("UPDATE users SET perms=? WHERE id=?", (perms, uid))
+    if projects is not None:
+        CON.execute("UPDATE users SET projects=? WHERE id=?", (projects or None, uid))
     if body.get("password"):
         need(len(body["password"]) >= 6, "Пароль должен быть не короче 6 символов")
         salt = secrets.token_hex(8)
-        con.execute("UPDATE users SET pw_hash=?, salt=? WHERE id=?", (db.hash_pw(body["password"], salt), salt, uid))
-        con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
-    con.commit()
+        CON.execute("UPDATE users SET pw_hash=?, salt=? WHERE id=?", (db.hash_pw(body["password"], salt), salt, uid))
+        CON.execute("DELETE FROM sessions WHERE user_id=? AND impersonator_id IS NULL", (uid,))
+    CON.commit()
     return {"ok": True}
 
 
+@route("POST", r"/api/users/(\d+)/login-as")
+def api_user_login_as(con, user, body, q, h, uid):
+    """Руководитель входит в аккаунт менеджера без его пароля. Действия пишутся в историю с пометкой."""
+    require_role(user, "director")
+    need(not user.get("impersonator_id"), "Сначала вернитесь в свой аккаунт")
+    need(uid != user["id"], "Это ваш аккаунт")
+    u = row(CON, "SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (uid,))
+    need(u, "Пользователь не найден")
+    need(u["role"] != "director", "Входить можно только в аккаунты менеджеров")
+    allowed = user_projects(u)
+    pid = user["project_id"] if allowed is None or user["project_id"] in allowed else (allowed[0] if allowed else 1)
+    token = secrets.token_hex(24)
+    CON.execute("INSERT INTO sessions(token, user_id, created, project_id, impersonator_id) VALUES(?,?,?,?,?)",
+                (token, uid, now(), pid, user["id"]))
+    CON.execute("DELETE FROM sessions WHERE token=?", (h.token,))
+    CON.commit()
+    h.set_cookie = f"sid={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400"
+    return {"ok": True, "name": u["name"]}
+
+
+@route("POST", "/api/login-back")
+def api_login_back(con, user, body, q, h):
+    """Возврат руководителя из аккаунта менеджера в свой."""
+    need(user.get("impersonator_id"), "Вы и так в своём аккаунте")
+    d = row(CON, "SELECT * FROM users WHERE id=? AND deleted_at IS NULL", (user["impersonator_id"],))
+    need(d, "Аккаунт руководителя не найден — войдите заново")
+    token = secrets.token_hex(24)
+    CON.execute("INSERT INTO sessions(token, user_id, created, project_id) VALUES(?,?,?,?)",
+                (token, d["id"], now(), user["project_id"]))
+    CON.execute("DELETE FROM sessions WHERE token=?", (h.token,))
+    CON.commit()
+    h.set_cookie = f"sid={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+    return {"ok": True}
+
+
+HIST_SQL = ("SELECT h.*, u.name || CASE WHEN b.name IS NOT NULL THEN ' (вход руководителя ' || b.name || ')' ELSE '' END AS user"
+            " FROM history h LEFT JOIN users u ON u.id=h.user_id LEFT JOIN users b ON b.id=h.by_user_id")
+
+
 def _history(con, entity, eid):
-    return rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id"
-                     " WHERE entity=? AND entity_id=? ORDER BY h.id DESC", (entity, eid))
+    return rows(con, HIST_SQL + " WHERE entity=? AND entity_id=? ORDER BY h.id DESC", (entity, eid))
 
 
 @route("GET", "/api/history")
@@ -1879,7 +2148,7 @@ def api_history(con, user, body, q, h):
     ent = q.get("entity", [None])[0]
     if ent:
         return _history(con, ent, int(q.get("id", ["0"])[0]))
-    return rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id ORDER BY h.id DESC LIMIT 300")
+    return rows(con, HIST_SQL + " ORDER BY h.id DESC LIMIT 300")
 
 
 # ===================== HTTP =====================
@@ -1925,7 +2194,7 @@ def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
             return _json(400, {"error": "Некорректный JSON"})
     cookie = SimpleCookie(cookie_header or "")
     ctx = Ctx(cookie["sid"].value if "sid" in cookie else None, secure)
-    for m, rx, fn, auth in ROUTES:
+    for m, rx, fn, auth, perm in ROUTES:
         if m != method:
             continue
         mt = rx.match(url.path)
@@ -1936,12 +2205,23 @@ def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
             try:
                 user = None
                 if auth:
-                    user = row(CON, "SELECT u.id, u.login, u.name, u.role, s.project_id FROM sessions s JOIN users u ON u.id=s.user_id"
-                               " WHERE s.token=?", (ctx.token or "",))
+                    user = row(CON, "SELECT u.id, u.login, u.name, u.role, u.perms, u.projects, s.project_id, s.impersonator_id"
+                               " FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND u.deleted_at IS NULL", (ctx.token or "",))
                     if not user:
                         return _json(401, {"error": "Требуется вход"})
-                    con = project_con(user["project_id"] or 1)
-                    user["project_id"] = 1 if con is CON else user["project_id"]
+                    allowed = user_projects(user)
+                    pid = user["project_id"] or 1
+                    if allowed is not None and pid not in allowed:
+                        ok = [p["id"] for p in projects_list() if p["id"] in allowed]
+                        if not ok:
+                            return _json(403, {"error": "Нет доступа ни к одному проекту. Обратитесь к руководителю."})
+                        pid = ok[0]
+                        CON.execute("UPDATE sessions SET project_id=? WHERE token=?", (pid, ctx.token))
+                        CON.commit()
+                    con = project_con(pid)
+                    user["project_id"] = 1 if con is CON else pid
+                    if perm:
+                        require_perm(user, perm)
                 args = [int(g) for g in mt.groups()]
                 res = fn(con, user, body, q, ctx, *args)
                 cookie_out = ctx.set_cookie
