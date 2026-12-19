@@ -2,7 +2,7 @@
 /* Сервис-воркер: позволяет установить приложение и открывать его без интернета.
    Файлы приложения — «сначала сеть» (обновления приходят сразу), без сети — из кэша.
    Движок Pyodide с CDN — «сначала кэш» (у него версия в адресе). Запросы /api/ не кэшируются. */
-const CACHE = 'sales-app-v1';
+const CACHE = 'sales-app-v2';
 const CDN = 'https://cdn.jsdelivr.net/';
 const SHELL = ['bridge.js', 'py/db.py', 'py/demo.py', 'py/importer.py', 'py/logic.py', 'py/server.py', 'py/xlsx_writer.py', './', 'index.html', 'app.js', 'style.css', 'pwa.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/apple-touch-icon.png'];

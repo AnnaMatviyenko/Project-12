@@ -19,7 +19,8 @@ const CPTYPE = { customer: 'Заказчик', supplier: 'Поставщик', b
 const cpName = (id) => S.meta.counterparties.find((c) => c.id === id)?.name || '—';
 const isCustomer = (c) => c.type === 'customer' || c.type === 'both';
 const isSupplier = (c) => c.type === 'supplier' || c.type === 'both';
-const canPrice = () => S.user.role !== 'sales';
+const canPrice = () => true;  // цены закупа и продажи вносят все менеджеры
+const isDir = () => S.user.role === 'director';
 
 async function api(method, url, body) {
   const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, credentials: 'same-origin' });
@@ -165,7 +166,46 @@ function renderImportBadge() {
   el.onclick = () => { location.hash = '#/import'; };
   el.style.cursor = 'pointer';
 }
-async function loadMeta() { S.meta = await GET('/api/meta'); S.user = S.meta.user; renderImportBadge(); }
+async function loadMeta() { S.meta = await GET('/api/meta'); S.user = S.meta.user; renderImportBadge(); renderProjects(); }
+
+/* ============ проекты ============ */
+function renderProjects() {
+  const sel = $('#projSel'); if (!sel) return;
+  const cur = S.meta.project ? S.meta.project.id : null;
+  sel.innerHTML = options(S.meta.projects || [], cur) + (isDir() ? '<option value="__new">+ Новый проект…</option><option value="__manage">Управление проектами…</option>' : '');
+  sel.onchange = () => {
+    const v = sel.value; sel.value = cur;
+    if (v === '__new') return projForm();
+    if (v === '__manage') { location.hash = '#/projects'; return; }
+    projSwitch(+v);
+  };
+  document.title = (S.meta.project && (S.meta.projects || []).length > 1 ? S.meta.project.name + ' · ' : '') + 'Контроль продаж и снабжения';
+}
+async function projSwitch(id) {
+  if (S.dirty && !confirm('Есть несохранённые изменения. Переключить проект?')) return;
+  await run(() => POST(`/api/projects/${id}/switch`));
+  S.dirty = false; IMP.preview = null;
+  const p = (S.meta.projects || []).find((x) => x.id === id);
+  const h = location.hash || '#/';
+  // карточки документов относятся к прежнему проекту — возвращаемся к списку
+  const m = h.match(/^#(\/[a-z]+)\/(\d+|new)/);
+  if (m) location.hash = '#' + m[1]; else router();
+  toast('Проект: ' + (p ? p.name : id));
+}
+function projForm(id) {
+  const p = id ? S.meta.projects.find((x) => x.id === id) : null;
+  openModal(`<h2>${p ? 'Переименовать проект' : 'Новый проект'}</h2><form id="projF" onsubmit="event.preventDefault();projSave(${id || 'null'})"><div class="form-grid">
+    <label class="wide">Название проекта<input name="name" value="${esc(p ? p.name : '')}" required placeholder="Например: ЖК «Алатау»"></label>
+    ${p ? '' : `<label class="wide check"><input type="checkbox" name="copy_catalog"> Скопировать номенклатуру с ценами и контрагентов из текущего проекта «${esc(S.meta.project ? S.meta.project.name : '')}»</label>
+    <div class="wide muted small">У проекта будут свои товары, цены закупа и продажи, контрагенты, заявки, склады и остатки. Склады и настройки копируются из текущего проекта. Пользователи общие для всех проектов.</div>`}
+    </div><div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">${p ? 'Сохранить' : 'Создать и перейти'}</button></div></form>`);
+}
+async function projSave(id) {
+  const b = formData($('#projF'));
+  if (id) { await run(() => PUT('/api/projects/' + id, b), 'Сохранено'); closeModal(); router(); return; }
+  await run(() => POST('/api/projects', b), 'Проект создан');
+  closeModal(); location.hash = '#/products'; router();
+}
 
 const ROUTES = [];
 const R = (rx, fn) => ROUTES.push([new RegExp('^' + rx + '$'), fn]);
@@ -206,6 +246,15 @@ setInterval(() => { if (!S.dirty && $('#modal').classList.contains('hidden') && 
 document.addEventListener('input', (e) => { if (e.target.closest('.editor')) S.dirty = true; });
 window.addEventListener('hashchange', () => { S.dirty = false; });
 
+R('/projects', async () => {
+  if (!isDir()) { mount('<div class="warn">Управлять проектами может только руководитель.</div>'); return; }
+  const list = await GET('/api/projects');
+  mount(`<div class="row"><h1>Проекты</h1><span class="spacer"></span><button class="btn primary" onclick="projForm()">+ Новый проект</button></div>
+    ${table('projs', [{ k: 'name', t: 'Проект', f: (p) => esc(p.name) + (p.current ? ' ' + pill('текущий', 'green') : '') }, { k: 'created_at', t: 'Создан', f: (p) => fmtD(p.created_at) },
+    { k: 'id', t: '', f: (p) => `${p.current ? '' : `<button class="btn small" onclick="projSwitch(${p.id})">Перейти</button> `}<button class="btn small" onclick="projForm(${p.id})">Переименовать</button>` }], list, { noSearch: true })}
+    <div class="card small muted">Каждый проект ведётся отдельно: своя номенклатура и цены, контрагенты, заявки, заказы, склады, остатки, оплаты и настройки. Менеджеры выбирают проект в шапке. Создавать проекты может только руководитель; сводка по всем проектам — в «Сводке руководителя».</div>`);
+});
+
 /* ============ Требует внимания ============ */
 let ATT_ROLE = null;
 R('/', async () => {
@@ -243,9 +292,20 @@ function periodPicker(cb) {
 }
 R('/dashboard', async () => {
   const [f, t] = periodRange(DASH_PERIOD, S.pf, S.pt);
-  const d = await GET(`/api/dashboard?from=${f}&to=${t}`);
+  const [d, all] = await Promise.all([GET(`/api/dashboard?from=${f}&to=${t}`), isDir() ? GET(`/api/dashboard/projects?from=${f}&to=${t}`) : null]);
   const ac = d.attention_counts || {};
-  mount(`<h1>Сводка руководителя</h1>${periodPicker()}
+  const many = all && all.length > 1;
+  const PC = [['revenue', 'Выручка'], ['profit_calc', 'Прибыль (расчёт)'], ['expenses_total', 'Доп. расходы'], ['profit_after', 'Прибыль после расходов'],
+    ['receivable', 'Долг заказчиков'], ['receivable_overdue', 'в т. ч. просрочено'], ['payable', 'Долг поставщикам'], ['payable_overdue', 'в т. ч. просрочено']];
+  const sum = (k) => all.reduce((a, x) => a + (x[k] || 0), 0);
+  const projTable = many ? `<h2>По проектам</h2><div class="card tbl-wrap"><table class="proj-grid"><thead><tr><th>Проект</th>${PC.map(([, t]) => `<th class="num">${t}</th>`).join('')}<th>Внимание</th><th></th></tr></thead><tbody>
+    ${all.map((x) => `<tr class="${x.current ? 'cur' : ''}"><td><b>${esc(x.project)}</b>${x.current ? ' <span class="muted small">(открыт)</span>' : ''}</td>
+      ${PC.map(([k]) => `<td class="num ${(k.endsWith('overdue') || k === 'profit_after') && x[k] < 0 || (k.endsWith('overdue') && x[k] > 0) ? 'neg' : ''}">${money0(x[k])}</td>`).join('')}
+      <td>${pill(String((x.attention_counts || {}).red || 0), 'red')} ${pill(String((x.attention_counts || {}).orange || 0), 'orange')}</td>
+      <td>${x.current ? '' : `<button class="btn small" onclick="projSwitch(${x.project_id})">Открыть</button>`}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>Итого по ${all.length} проектам</td>${PC.map(([k]) => `<td class="num">${money0(sum(k))}</td>`).join('')}<td></td><td></td></tr></tfoot></table></div>
+    <h2>Проект «${esc(S.meta.project ? S.meta.project.name : '')}» подробно</h2>` : '';
+  mount(`<h1>Сводка руководителя</h1>${periodPicker()}${projTable}
   <div class="kpis">
     <div class="kpi"><div class="t">Прибыль за период (по закупу из расчёта)</div><div class="v">${money0(d.profit_calc)}</div>
       <div class="s">Выручка ${money0(d.revenue)} · строк отгрузок ${d.profit_lines}</div>
@@ -380,7 +440,7 @@ R('/orders/(new|\\d+)', async (id) => {
         <label>Номер<input name="number" value="${esc(o.number || '')}" placeholder="автоматически"></label>
         <label>Дата<input name="date" type="date" value="${esc(o.date)}" required></label>
         <label>Заказчик (платит)<select name="customer_id" required onchange="ordCustomerChanged(this.value)">${options(customers, o.customer_id, { empty: '— выберите —' })}</select></label>
-        <label title="Получает товар по доверенности; по умолчанию — заказчик">Подрядчик (получатель)<select name="contractor_id" id="ordContractor">${options(S.meta.counterparties, o.contractor_id || o.customer_id, { empty: '— как заказчик —' })}</select></label>
+        <label title="Получает товар по доверенности; по умолчанию — заказчик">Подрядчик (получатель)<select name="contractor_id" id="ordContractor">${options([...S.meta.counterparties].sort((a, b) => (b.is_contractor || 0) - (a.is_contractor || 0) || a.name.localeCompare(b.name, 'ru')), o.contractor_id || o.customer_id, { empty: '— как заказчик —', label: (c) => c.name + (c.is_contractor ? ' · подрядчик' : '') })}</select></label>
         <label>Куратор (фамилия) *<input name="curator" value="${esc(o.curator || '')}" required placeholder="обязательно"></label>
         <label>Склад<select name="warehouse_id" required>${options(S.meta.warehouses, o.warehouse_id)}</select></label>
         <label>Желаемая дата отгрузки<input name="desired_date" type="date" value="${esc(o.desired_date || '')}"></label>
@@ -824,32 +884,42 @@ R('/products', async () => {
   const list = await GET('/api/products');
   mount(`<div class="row"><h1>Номенклатура и цены</h1><span class="spacer"></span><button class="btn primary" onclick="prodForm()">+ Позиция</button></div>
     ${table('prods', [
-    { k: 'code', t: 'Код 1С' }, { k: 'name', t: 'Наименование' }, { k: 'unit', t: 'Ед.' }, { k: 'grp', t: 'Группа' },
+    { k: 'code', t: 'Код' }, { k: 'name', t: 'Наименование' }, { k: 'unit', t: 'Ед.' }, { k: 'grp', t: 'Группа' },
     { k: 'purchase_price', t: 'Закуп', num: true, f: (p) => money(p.purchase_price) }, { k: 'markup', t: 'Наценка %', num: true },
     { k: 'sale_price', t: 'Цена продажи', num: true, f: (p) => money(p.sale_price) }, { k: 'unit_profit', t: 'Прибыль/ед.', num: true, f: (p) => money(p.unit_profit) },
     { k: 'min_stock', t: 'Мин. остаток', num: true },
     { k: 'id', t: '', f: (p) => `<button class="btn small" onclick="prodForm(${p.id})">Изменить</button> <button class="btn small" onclick="prodHist(${p.id})">История цены</button>` }],
     list, { file: 'nomenklatura' })}
-    ${canPrice() ? '' : '<div class="card small muted">Цену закупа и наценку меняют снабжение и руководитель.</div>'}`);
+    <div class="card small muted">Позиции, цены закупа и продажи вносят менеджеры; цены действуют только в текущем проекте. Все изменения цен сохраняются в истории.</div>`);
   S.prods = list;
 });
 function prodForm(id) {
   const p = id ? S.prods.find((x) => x.id === id) : { unit: 'шт', markup: 0, purchase_price: 0, min_stock: 0 };
-  const dis = canPrice() ? '' : 'disabled';
+  const dis = '';
+  if (!id) p.markup = num(S.meta.settings.default_markup);
+  const sp = Math.round(num(p.purchase_price) * (1 + num(p.markup) / 100) * 100) / 100;
   openModal(`<h2>${id ? 'Позиция' : 'Новая позиция'}</h2><form id="prodF" onsubmit="event.preventDefault();prodSave(${id || 'null'})"><div class="form-grid">
-    <label>Код / артикул 1С<input name="code" value="${esc(p.code || '')}" required></label>
+    <label>Код / артикул 1С<input name="code" value="${esc(p.code || '')}" placeholder="${id ? '' : 'присвоится автоматически'}"></label>
     <label class="wide">Наименование<input name="name" value="${esc(p.name || '')}" required></label>
     <label>Ед. изм.<input name="unit" value="${esc(p.unit || '')}"></label><label>Группа<input name="grp" value="${esc(p.grp || '')}"></label>
     <label>Цена закупа, ₸<input name="purchase_price" inputmode="decimal" value="${esc(p.purchase_price)}" ${dis} oninput="prodCalc()"></label>
-    <label>Наценка %<input name="markup" inputmode="decimal" value="${esc(p.markup)}" ${dis} oninput="prodCalc()"></label>
+    <label>Наценка %<input name="markup" inputmode="decimal" value="${esc(Math.round(num(p.markup) * 100) / 100)}" ${dis} oninput="prodCalc()"></label>
+    <label>Цена продажи, ₸<input name="sale_price" inputmode="decimal" value="${esc(sp)}" oninput="prodCalc(true)"></label>
     <label>Мин. остаток<input name="min_stock" inputmode="decimal" value="${esc(p.min_stock)}"></label>
     <div id="prodCalc" class="wide muted"></div></div>
     <div class="modal-actions">${id ? `<button type="button" class="btn danger" onclick="prodDel(${id})">Удалить</button><span class="spacer"></span>` : ''}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
   prodCalc();
 }
-function prodCalc() { const f = $('#prodF'); const pp = num(f.purchase_price.value), m = num(f.markup.value); const sp = pp * (1 + m / 100); $('#prodCalc').innerHTML = `Цена продажи: <b>${money(sp)}</b> · прибыль на единицу: <b>${money(sp - pp)}</b>`; }
+function prodCalc(fromSale) {
+  const f = $('#prodF'); const pp = num(f.purchase_price.value);
+  let sp;
+  if (fromSale) { sp = num(f.sale_price.value); if (pp > 0) f.markup.value = Math.round((sp / pp - 1) * 10000) / 100; }
+  else { sp = Math.round(pp * (1 + num(f.markup.value) / 100) * 100) / 100; f.sale_price.value = sp; }
+  $('#prodCalc').innerHTML = `Прибыль на единицу: <b class="${sp - pp < 0 ? 'neg' : ''}">${money(sp - pp)}</b>${pp > 0 ? '' : ' · <span class="muted">укажите цену закупа, чтобы рассчитать наценку</span>'}`;
+}
 async function prodSave(id) {
   const f = $('#prodF'); const b = formData(f); b.purchase_price = num(f.purchase_price.value); b.markup = num(f.markup.value); b.min_stock = num(b.min_stock);
+  b.sale_price = num(f.sale_price.value);
   await run(() => id ? PUT('/api/products/' + id, b) : POST('/api/products', b), 'Сохранено'); closeModal(); router();
 }
 async function prodDel(id) { if (!confirm('Удалить позицию?')) return; await run(() => DEL('/api/products/' + id), 'Удалено'); closeModal(); router(); }
@@ -861,15 +931,16 @@ async function prodHist(id) {
 R('/counterparties', async () => {
   const list = await GET('/api/counterparties'); S.cps = list;
   mount(`<div class="row"><h1>Контрагенты</h1><span class="spacer"></span><button class="btn primary" onclick="cpForm()">+ Контрагент</button></div>
-    ${table('cps', [{ k: 'name', t: 'Наименование (как в 1С)' }, { k: 'type', t: 'Тип', f: (c) => CPTYPE[c.type] }, { k: 'deferral_days', t: 'Отсрочка, дн.', num: true }, { k: 'contact', t: 'Контакт' },
+    ${table('cps', [{ k: 'name', t: 'Наименование (как в 1С)' }, { k: 'type', t: 'Тип', v: (c) => CPTYPE[c.type] + (c.is_contractor ? ', подрядчик' : ''), f: (c) => esc(CPTYPE[c.type]) + (c.is_contractor ? ' ' + pill('подрядчик') : '') }, { k: 'deferral_days', t: 'Отсрочка, дн.', num: true }, { k: 'contact', t: 'Контакт' },
     { k: 'id', t: '', f: (c) => `<button class="btn small" onclick="cpForm(${c.id})">Изменить</button>` }], list, { file: 'kontragenty' })}`);
 });
 function cpForm(id) {
-  const c = id ? S.cps.find((x) => x.id === id) : { type: 'customer', deferral_days: 0 };
+  const c = id ? S.cps.find((x) => x.id === id) : { type: 'customer', deferral_days: 0, is_contractor: 0 };
   openModal(`<h2>${id ? 'Контрагент' : 'Новый контрагент'}</h2><form id="cpF" onsubmit="event.preventDefault();cpSave(${id || 'null'})"><div class="form-grid">
     <label class="wide">Наименование (как в 1С)<input name="name" value="${esc(c.name || '')}" required></label>
     <label>Тип<select name="type">${Object.entries(CPTYPE).map(([k, v]) => `<option value="${k}" ${c.type === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
     <label>Отсрочка оплаты, дней<input name="deferral_days" inputmode="numeric" value="${esc(c.deferral_days)}"></label>
+    <label class="wide check"><input type="checkbox" name="is_contractor" ${c.is_contractor ? 'checked' : ''}> Подрядчик — получает товар по доверенности (выбирается в заявке как «Подрядчик»)</label>
     <label class="wide">Контакт<input name="contact" value="${esc(c.contact || '')}"></label></div>
     <div class="modal-actions">${id ? `<button type="button" class="btn danger" onclick="cpDel(${id})">Удалить</button><span class="spacer"></span>` : ''}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
 }
@@ -982,11 +1053,12 @@ R('/settings', async () => {
   const T = [['threshold_receivable_soon', 'Дебиторка скоро — за сколько дней до срока'], ['threshold_payable_week', 'Оплаты поставщикам — за сколько дней'],
     ['threshold_stale_order', 'Заявка без движения — дольше скольких дней'], ['threshold_spec_expiring', 'Истекает спецификация — за сколько дней'], ['threshold_import_stale', 'Импорт устарел — больше скольких рабочих дней'],
     ['threshold_esf_days', 'ЭСФ — не позднее скольких дней с отгрузки'], ['threshold_esf_warn', 'ЭСФ — предупреждать за сколько дней до срока'], ['threshold_spec_original', 'Оригинал спецификации — ждать не дольше скольких дней']];
-  const P = [['order_prefix', 'Префикс номера заявки'], ['po_prefix', 'Префикс номера заказа поставщику'], ['shipment_prefix', 'Префикс номера отгрузки'], ['receipt_prefix', 'Префикс номера прихода'], ['transfer_prefix', 'Префикс номера перемещения']];
-  mount(`<h1>Настройки</h1>
+  const P = [['order_prefix', 'Префикс номера заявки'], ['po_prefix', 'Префикс номера заказа поставщику'], ['shipment_prefix', 'Префикс номера отгрузки'], ['receipt_prefix', 'Префикс номера прихода'], ['transfer_prefix', 'Префикс номера перемещения'], ['product_prefix', 'Префикс кода новой позиции']];
+  mount(`<h1>Настройки</h1><div class="muted small" style="margin:-6px 0 10px">Пороги, префиксы и наценка — для проекта «${esc(S.meta.project ? S.meta.project.name : '')}». Пароль и пользователи — общие для всех проектов.</div>
     <form id="setF" class="card" onsubmit="event.preventDefault();setSave()"><h3 style="margin-top:0">Пороги «Требует внимания»</h3><div class="form-grid">
       ${T.map(([k, l]) => `<label>${l}<input name="${k}" inputmode="numeric" value="${esc(st[k])}" ${dir ? '' : 'disabled'}></label>`).join('')}
       ${P.map(([k, l]) => `<label>${l}<input name="${k}" value="${esc(st[k] || '')}" ${dir ? '' : 'disabled'}></label>`).join('')}
+      <label title="Подставляется в новую позицию номенклатуры этого проекта">Наценка по умолчанию, %<input name="default_markup" inputmode="decimal" value="${esc(st.default_markup ?? 0)}" ${dir ? '' : 'disabled'}></label>
       <label title="Отгрузки раньше этой даты не дают сигналов по документам">Контролировать документы с даты<input type="date" name="docs_control_from" value="${esc(st.docs_control_from || '')}" ${dir ? '' : 'disabled'}></label>
       <label class="check"><input type="checkbox" name="auto_reserve_on_receipt" ${+st.auto_reserve_on_receipt ? 'checked' : ''} ${dir ? '' : 'disabled'}> Приход и перемещение автоматически закрывают дефицит (резерв под заявки)</label></div>
       ${dir ? '<div class="row" style="margin-top:14px"><button class="btn primary">Сохранить</button></div>' : '<div class="muted small" style="margin-top:8px">Меняет руководитель.</div>'}</form>

@@ -42,7 +42,38 @@ import server, demo
 server.open_db("${DB}")
 demo.seed(server.CON)
 
-import base64
+import base64, io, zipfile, glob
+
+def close_all():
+    for c in list(server.PROJECT_CONS.values()):
+        c.close()
+    server.PROJECT_CONS.clear()
+    server.CON.close()
+
+def backup_js():
+    """Все проекты одним файлом: zip с основной базой и базами проектов."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(glob.glob("/data/*.db")):
+            z.write(f, os.path.basename(f))
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+def restore_js(b64):
+    data = base64.b64decode(b64)
+    if data[:15] == b"SQLite format 3":
+        files = {"data.db": data}                       # копия старого формата — один проект
+    else:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            files = {os.path.basename(n): z.read(n) for n in z.namelist() if n.endswith(".db")}
+        if "data.db" not in files:
+            return "В архиве нет основной базы data.db"
+    close_all()
+    for f in glob.glob("/data/*.db*"):
+        os.remove(f)
+    for n, b in files.items():
+        with open("/data/" + n, "wb") as fh:
+            fh.write(b)
+    return ""
 
 def dispatch_js(method, path, cookie, body):
     code, ctype, data, extra = server.dispatch(method, path, cookie, body.encode("utf-8") if body else b"", False)
@@ -87,20 +118,24 @@ def dispatch_js(method, path, cookie, body):
   window.PAGES = {
     async backup() {
       await ready;
-      const data = py.FS.readFile(DB);
+      const bin = atob(py.globals.get('backup_js')());
+      const data = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
-      a.download = 'sales-control-' + new Date().toISOString().slice(0, 10) + '.db';
+      a.href = URL.createObjectURL(new Blob([data], { type: 'application/zip' }));
+      a.download = 'sales-control-' + new Date().toISOString().slice(0, 10) + '.zip';
       a.click(); URL.revokeObjectURL(a.href);
     },
     async restore(file) {
       await ready;
       const buf = new Uint8Array(await file.arrayBuffer());
       const head = new TextDecoder().decode(buf.slice(0, 15));
-      if (head !== 'SQLite format 3') { alert('Это не файл резервной копии'); return; }
-      if (!confirm('Заменить все данные в этом браузере данными из файла?')) return;
-      py.runPython('server.CON.close()');
-      py.FS.writeFile(DB, buf);
+      if (head !== 'SQLite format 3' && !(buf[0] === 0x50 && buf[1] === 0x4b)) { alert('Это не файл резервной копии'); return; }
+      if (!confirm('Заменить все данные (все проекты) в этом браузере данными из файла?')) return;
+      let s = ''; const CH = 0x8000;
+      for (let i = 0; i < buf.length; i += CH) s += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+      const err = py.globals.get('restore_js')(btoa(s));
+      if (err) { alert(err); return; }
       await sync(false);
       localStorage.removeItem(SID);
       location.reload();
@@ -108,7 +143,7 @@ def dispatch_js(method, path, cookie, body):
     async reset() {
       if (!confirm('Удалить все данные в этом браузере и загрузить демо-данные заново?')) return;
       await ready;
-      py.runPython('server.CON.close()');
+      py.runPython('close_all()');
       for (const f of py.FS.readdir('/data')) if (f !== '.' && f !== '..') py.FS.unlink('/data/' + f);
       await sync(false);
       localStorage.removeItem(SID);
@@ -128,8 +163,8 @@ def dispatch_js(method, path, cookie, body):
     const me = document.querySelector('.topbar .me');
     if (me) {
       const tools = document.createElement('span');
-      tools.innerHTML = '<button class="btn link" style="color:#cfe0ff" onclick="PAGES.backup()" title="Скачать файл со всеми данными">Копия</button> · ' +
-        '<label class="btn link" style="color:#cfe0ff;display:inline;min-width:0;font-size:inherit;cursor:pointer" title="Загрузить данные из файла копии">Восстановить<input type="file" accept=".db" hidden onchange="PAGES.restore(this.files[0])"></label> · ' +
+      tools.innerHTML = '<button class="btn link" style="color:#cfe0ff" onclick="PAGES.backup()" title="Скачать файл со всеми данными всех проектов">Копия</button> · ' +
+        '<label class="btn link" style="color:#cfe0ff;display:inline;min-width:0;font-size:inherit;cursor:pointer" title="Загрузить данные из файла копии">Восстановить<input type="file" accept=".zip,.db" hidden onchange="PAGES.restore(this.files[0])"></label> · ' +
         '<button class="btn link" style="color:#cfe0ff" onclick="PAGES.reset()" title="Удалить данные и загрузить демо">Сброс</button> · ';
       me.prepend(tools);
     }
