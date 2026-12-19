@@ -102,7 +102,8 @@ def connect(path=None):
     con = sqlite3.connect(path, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
-    con.execute("PRAGMA journal_mode=WAL")
+    if not os.environ.get("SALES_NO_WAL"):
+        con.execute("PRAGMA journal_mode=WAL")
     return con
 
 
