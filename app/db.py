@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import sqlite3
+from datetime import date, datetime
 
 DB_PATH = os.environ.get("SALES_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "data.db"))
 
@@ -74,14 +75,66 @@ CREATE INDEX IF NOT EXISTS ix_rl_r ON receipt_lines(receipt_id);
 CREATE INDEX IF NOT EXISTS ix_hist ON history(entity, entity_id);
 """
 
+# Таблицы доработок (ТЗ Project2): создаются и в новых, и в существующих базах.
+NEW_TABLES = """
+CREATE TABLE IF NOT EXISTS stock_snap(warehouse_id INTEGER PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS transfers(
+  id INTEGER PRIMARY KEY, number TEXT UNIQUE NOT NULL, date TEXT NOT NULL,
+  from_wh INTEGER NOT NULL, to_wh INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'transit' CHECK(status IN ('transit','received','cancelled')),
+  received_date TEXT, received_at TEXT, delivery_cost REAL DEFAULT 0, ttn_no TEXT DEFAULT '', ttn_date TEXT,
+  order_id INTEGER, comment TEXT DEFAULT '', created_by INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS transfer_lines(
+  id INTEGER PRIMARY KEY, transfer_id INTEGER NOT NULL, product_id INTEGER NOT NULL,
+  qty REAL NOT NULL, qty_received REAL);
+CREATE TABLE IF NOT EXISTS expenses(
+  id INTEGER PRIMARY KEY, date TEXT NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL,
+  warehouse_id INTEGER, order_id INTEGER, doc_no TEXT DEFAULT '', doc_date TEXT,
+  comment TEXT DEFAULT '', created_by INTEGER, created_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_tl_t ON transfer_lines(transfer_id);
+"""
+
+# Новые колонки существующих таблиц: (таблица, колонка, определение).
+MIGRATIONS = [
+    ("orders", "curator", "TEXT DEFAULT ''"),
+    ("orders", "contractor_id", "INTEGER"),
+    ("shipments", "proxy_no", "TEXT DEFAULT ''"),
+    ("shipments", "proxy_date", "TEXT"),
+    ("shipments", "ttn_no", "TEXT DEFAULT ''"),
+    ("shipments", "ttn_date", "TEXT"),
+    ("shipments", "invoice_no", "TEXT DEFAULT ''"),
+    ("shipments", "invoice_date", "TEXT"),
+    ("shipments", "esf_no", "TEXT DEFAULT ''"),
+    ("shipments", "esf_date", "TEXT"),
+    ("shipments", "source", "TEXT DEFAULT '1c'"),
+    ("shipments", "comment", "TEXT DEFAULT ''"),
+    ("shipments", "created_by", "INTEGER"),
+    ("shipments", "created_at", "TEXT"),
+    ("receipts", "source", "TEXT DEFAULT '1c'"),
+    ("receipts", "comment", "TEXT DEFAULT ''"),
+    ("receipts", "created_by", "INTEGER"),
+    ("receipts", "created_at", "TEXT"),
+    ("specs", "signed_date", "TEXT"),
+    ("specs", "original_date", "TEXT"),
+    ("transfers", "received_at", "TEXT"),
+]
+
 DEFAULT_SETTINGS = {
     "threshold_receivable_soon": 3,     # дебиторка скоро, дней
     "threshold_payable_week": 7,        # оплаты поставщикам на неделе, дней
     "threshold_stale_order": 1,         # заявка без движения, дней
     "threshold_spec_expiring": 14,      # истекает спецификация, дней
     "threshold_import_stale": 1,        # импорт устарел, рабочих дней
+    "threshold_esf_days": 10,           # ЭСФ не позднее N дней с отгрузки
+    "threshold_esf_warn": 3,            # предупреждать за N дней до срока ЭСФ
+    "threshold_spec_original": 14,      # ждать оригинал спецификации, дней
+    "auto_reserve_on_receipt": 1,       # приход и перемещение закрывают дефицит
+    "docs_control_from": None,          # с какой даты контролировать документы (при первом запуске — сегодня)
     "order_prefix": "З-",
     "po_prefix": "ЗП-",
+    "transfer_prefix": "ПМ-",
+    "shipment_prefix": "ОТ-",
+    "receipt_prefix": "ПР-",
 }
 
 DEFAULT_USERS = [
@@ -107,12 +160,40 @@ def connect(path=None):
     return con
 
 
+def today_iso():
+    t = os.environ.get("APP_TODAY")
+    return t[:10] if t else date.today().isoformat()
+
+
+def now_ts():
+    """Метка времени «сегодня + текущее время» (APP_TODAY учитывается для тестов)."""
+    return today_iso() + "T" + datetime.now().strftime("%H:%M:%S")
+
+
+def migrate(con):
+    """Обновляет существующую базу: новые таблицы и колонки. Повторный запуск безопасен."""
+    con.executescript(NEW_TABLES)
+    for table, col, ddl in MIGRATIONS:
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        if col not in cols:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    # снимки остатков для баз, где остатки уже загружались
+    if not con.execute("SELECT 1 FROM stock_snap").fetchone():
+        last = con.execute("SELECT MAX(at) FROM imports WHERE kind='stock'").fetchone()[0]
+        if last:
+            for (w,) in con.execute("SELECT DISTINCT warehouse_id FROM stock").fetchall():
+                con.execute("INSERT OR IGNORE INTO stock_snap(warehouse_id, at) VALUES(?, ?)", (w, last))
+
+
 def init(con, with_users=True, password_file=None):
     """password_file: если задан, начальные пароли генерируются случайно и записываются в этот файл
     (для размещения в интернете), иначе используется DEFAULT_PASSWORD."""
     con.executescript(SCHEMA)
+    migrate(con)
     for k, v in DEFAULT_SETTINGS.items():
-        con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, json.dumps(v)))
+        if k == "docs_control_from":
+            v = today_iso()
+        con.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, json.dumps(v, ensure_ascii=False)))
     if with_users and not con.execute("SELECT 1 FROM users").fetchone():
         lines = []
         for login, name, role in DEFAULT_USERS:

@@ -1,6 +1,7 @@
 """Демонстрационные данные (даты — относительно сегодняшнего дня)."""
 from datetime import datetime, timedelta
 
+import db
 import logic
 
 
@@ -47,10 +48,14 @@ def seed(con):
     SP2 = spec("customer", C2, "СП-2026/21", D(-5), D(180), D(-1), "sent")
     SPS1 = spec("supplier", S1, "П-77", D(-90), D(270), D(-85), "signed")
     SPS2 = spec("supplier", S2, "П-12/26", D(-3), D(120), D(4), "draft")
+    SP3 = spec("customer", C3, "СП-2026/30", D(-22), D(90), D(-15), "signed")
+    ex("UPDATE specs SET signed_date=?, original_date=? WHERE id=?", (D(-56), D(-48), SP1))
+    ex("UPDATE specs SET signed_date=? WHERE id=?", (D(-86), SPS1))
+    ex("UPDATE specs SET signed_date=? WHERE id=?", (D(-20), SP3))  # оригинал не вернули
 
-    def order(num, date, cp, wh, desired, sp, status, changed, lines):
-        oid = ex("INSERT INTO orders(number, date, customer_id, warehouse_id, desired_date, spec_id, manager_id, status, status_changed_at, created_at)"
-                 " VALUES(?,?,?,?,?,?,?,?,?,?)", (num, date, cp, wh, desired, sp, sales, status, changed, changed)).lastrowid
+    def order(num, date, cp, wh, desired, sp, status, changed, lines, curator="Иванов", contractor=None):
+        oid = ex("INSERT INTO orders(number, date, customer_id, contractor_id, curator, warehouse_id, desired_date, spec_id, manager_id, status, status_changed_at, created_at)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (num, date, cp, contractor or cp, curator, wh, desired, sp, sales, status, changed, changed)).lastrowid
         for i, (code, q, res) in enumerate(lines):
             pp = products[[p[0] for p in products].index(code)][4]
             mk = products[[p[0] for p in products].index(code)][5]
@@ -59,9 +64,9 @@ def seed(con):
         return oid
     O1 = order("З-0001", D(-40), C1, W1, D(-30), SP1, "reserve", ts(-38), [("A-001", 1000, 1000), ("B-010", 50, 50)])
     O2 = order("З-0002", D(-20), C1, W1, D(-5), SP1, "reserve", ts(-18), [("C-100", 6, 6), ("B-020", 4, 4)])
-    O3 = order("З-0003", D(-6), C2, W2, D(5), SP2, "reserve", ts(-4), [("A-002", 1200, 600), ("D-200", 120, 0)])
-    order("З-0004", D(-4), C3, W1, D(3), None, "new", ts(-4), [("D-201", 80, 0)])
-    order("З-0005", D(-1), C2, W2, D(10), None, "calc", ts(-1), [("C-101", 8, 0), ("E-300", 400, 0)])
+    O3 = order("З-0003", D(-6), C2, W2, D(5), SP2, "reserve", ts(-4), [("A-002", 1200, 600), ("D-200", 120, 0)], "Петров", C3)
+    order("З-0004", D(-4), C3, W1, D(3), SP3, "new", ts(-4), [("D-201", 80, 0)], "Сидорова")
+    O5 = order("З-0005", D(-1), C2, W2, D(10), None, "calc", ts(-1), [("C-101", 8, 0), ("E-300", 400, 0)], "Петров")
 
     def po(num, date, sup, wh, expected, sp, status, prepay_date, prepay, lines):
         p = ex("INSERT INTO purchase_orders(number, date, supplier_id, warehouse_id, expected_date, prepay_date, prepay_amount, spec_id, manager_id, status, status_changed_at, created_at)"
@@ -82,7 +87,9 @@ def seed(con):
         return s
     ship("РН-101", D(-33), C1, W1, O1, "З-0001", [("A-001", 600, 525), ("B-010", 50, 2730)])
     ship("РН-118", D(-20), C1, W1, O1, "З-0001", [("A-001", 400, 525)])
-    ship("РН-131", D(-3), C1, W1, O2, "З-0002", [("C-100", 3, 17400)])
+    s131 = ship("РН-131", D(-3), C1, W1, O2, "З-0002", [("C-100", 3, 17400)])
+    ex("UPDATE shipments SET proxy_no='Д-31', proxy_date=?, ttn_no='ТТН-131', ttn_date=?, invoice_no='РН-131', invoice_date=? WHERE id=?",
+       (D(-4), D(-3), D(-3), s131))  # нет только ЭСФ
     ship("РН-133", D(-2), C3, W1, None, "", [("D-201", 10, 1323)], cost=False)
 
     def receipt(no, date, sup, wh, po_id, lines):
@@ -98,6 +105,31 @@ def seed(con):
         ex("INSERT INTO payments(date, counterparty_id, amount, direction, basis, source, created_at) VALUES(?,?,?,?,?,'manual',?)",
            (date, cp, amt, direction, basis, ts(0)))
 
+    # ручная отгрузка, оформленная сегодня в приложении (после загрузки остатков)
+    sm = ex("INSERT INTO shipments(doc_no, doc_date, counterparty_id, warehouse_id, order_id, order_key, source, proxy_no, proxy_date, ttn_no, ttn_date,"
+            " comment, created_by, created_at) VALUES(?,?,?,?,?,?,'manual',?,?,?,?,?,?,?)",
+            ("ОТ-0001", D(0), C2, W2, O3, "З-0003", "Д-77", D(-1), "ТТН-0451", D(0), "получатель — ИП Сейткали", sales, ts(0))).lastrowid
+    ex("INSERT INTO shipment_lines(shipment_id, product_id, qty, price, amount, cost) VALUES(?,?,?,?,?,NULL)", (sm, pid["A-002"], 300, 362.5, 300 * 362.5))
+
+    # перемещения между складами
+    def transfer(num, date, frm, to, status, recv, cost, order_id, ttn, lines):
+        tid = ex("INSERT INTO transfers(number, date, from_wh, to_wh, status, received_date, received_at, delivery_cost, ttn_no, ttn_date, order_id, comment, created_by, created_at)"
+                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (num, date, frm, to, status, recv, ts(0) if recv else None, cost, ttn, date if ttn else None, order_id, "", supply, ts(0))).lastrowid
+        for code, q in lines:
+            ex("INSERT INTO transfer_lines(transfer_id, product_id, qty, qty_received) VALUES(?,?,?,?)", (tid, pid[code], q, q if recv else None))
+    transfer("ПМ-0001", D(0), W3, W2, "received", D(0), 18000, O5, "ТТН-0450", [("E-300", 200)])
+    transfer("ПМ-0002", D(0), W3, W1, "transit", None, 12000, None, "", [("B-011", 10)])
+
+    # дополнительные расходы
+    for date, typ, amt, wh, oid, doc, comment in [
+            (D(-31), "delivery_contractor", 25000, W1, O1, "Акт 118", "доставка до объекта"),
+            (D(-3), "loading", 12000, W1, None, "", "погрузка щитов"),
+            (D(-10), "bank_fee", 3500, None, None, "", "комиссия за платёж")]:
+        ex("INSERT INTO expenses(date, type, amount, warehouse_id, order_id, doc_no, comment, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+           (date, typ, amt, wh, oid, doc, comment, supply, ts(0)))
+    db.set_setting(con, "docs_control_from", D(-30))
+
     stock = [(W1, "A-001", 150), (W1, "A-002", 400), (W1, "B-010", 30), (W1, "B-011", 60), (W1, "B-020", 6),
              (W1, "C-100", 4), (W1, "D-201", 70), (W1, "D-200", 60), (W2, "A-002", 600), (W2, "D-200", 40),
              (W2, "E-300", 250), (W2, "C-101", 2), (W3, "E-300", 900), (W3, "B-011", 25)]
@@ -105,5 +137,7 @@ def seed(con):
         ex("INSERT INTO stock(warehouse_id, product_id, qty) VALUES(?,?,?)", (w, pid[code], q))
     for k in ("stock", "sales", "receipts"):
         ex("INSERT INTO imports(kind, at, user_id, filename, stats) VALUES(?,?,?,?,?)", (k, ts(-1), supply, "демо", "{}"))
+    for w in (W1, W2, W3):
+        ex("INSERT OR REPLACE INTO stock_snap(warehouse_id, at) VALUES(?,?)", (w, ts(-1)))
     con.commit()
     return True

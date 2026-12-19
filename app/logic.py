@@ -4,10 +4,10 @@
 это занимает миллисекунды и гарантирует, что все экраны видят согласованные цифры.
 """
 import os
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import date, timedelta
 
-from db import get_settings, rows
+from db import get_settings, now_ts, rows
 
 EPS = 0.005
 
@@ -27,6 +27,19 @@ SPEC_STATUSES = {
     "not_required": "Не требуется", "annulled": "Аннулирована",
 }
 SPEC_OK = ("signed", "not_required")
+TRANSFER_STATUSES = {"transit": "В пути", "received": "Принято", "cancelled": "Отменено"}
+EXPENSE_TYPES = OrderedDict([
+    ("transfer_delivery", "Доставка при перемещении"),
+    ("delivery_contractor", "Доставка подрядчику"),
+    ("delivery_supplier", "Доставка от поставщика"),
+    ("loading", "Погрузка / разгрузка"),
+    ("storage", "Хранение"),
+    ("bank_fee", "Банковская комиссия"),
+    ("other", "Прочие расходы"),
+])
+EXPENSE_MANUAL = [k for k in EXPENSE_TYPES if k != "transfer_delivery"]
+SHIPMENT_DOCS = [("proxy", "Доверенность"), ("ttn", "ТТН"), ("invoice", "Накладная"), ("esf", "ЭСФ")]
+SOURCE_LABELS = {"manual": "Вручную", "1c": "1С"}
 
 
 def get_today():
@@ -78,13 +91,22 @@ class Snap:
         self.receipt_lines = rows(con, "SELECT * FROM receipt_lines ORDER BY receipt_id, id")
         self.payments = rows(con, "SELECT * FROM payments ORDER BY date, id")
         self.stock = {(s["warehouse_id"], s["product_id"]): s["qty"] for s in rows(con, "SELECT * FROM stock")}
+        self.snap_at = {r["warehouse_id"]: r["at"] for r in rows(con, "SELECT * FROM stock_snap")}
+        self.transfers = {t["id"]: t for t in rows(con, "SELECT * FROM transfers ORDER BY date, id")}
+        self.transfer_lines = rows(con, "SELECT * FROM transfer_lines ORDER BY transfer_id, id")
+        self.manual_expenses = rows(con, "SELECT * FROM expenses ORDER BY date, id")
+        self.docs_from = self.settings.get("docs_control_from") or "0000-00-00"
         self._compute_shipments()
         self._compute_receipts()
         self._compute_customer_ledger()
         self._compute_orders()
         self._compute_pos()
         self._compute_supplier_ledger()
+        self._compute_specs()
+        self._compute_transfers()
+        self._compute_on_hand()
         self._compute_stock()
+        self._compute_expenses()
 
     # ---------- отгрузки и приходы ----------
     def _compute_shipments(self):
@@ -96,11 +118,18 @@ class Snap:
             if s:
                 s["lines"].append(l)
                 s["amount"] += l["amount"] or 0
+        esf_days = int(self.settings.get("threshold_esf_days", 10))
         for s in self.shipments.values():
             cp = self.cps.get(s["counterparty_id"])
             defer = cp["deferral_days"] if cp else 0
             s["due_date"] = (d(s["doc_date"]) + timedelta(days=defer or 0)).isoformat()
             s["amount"] = r2(s["amount"])
+            s["source"] = s.get("source") or "1c"
+            s["source_label"] = SOURCE_LABELS.get(s["source"], s["source"])
+            s["esf_due"] = (d(s["doc_date"]) + timedelta(days=esf_days)).isoformat()
+            s["docs_missing"] = [label for k, label in SHIPMENT_DOCS if not (s.get(k + "_no") and s.get(k + "_date"))]
+            s["docs_complete"] = not s["docs_missing"]
+            s["docs_controlled"] = s["doc_date"] >= self.docs_from
 
     def _compute_receipts(self):
         for r in self.receipts.values():
@@ -116,6 +145,8 @@ class Snap:
             defer = cp["deferral_days"] if cp else 0
             r["due_date"] = (d(r["doc_date"]) + timedelta(days=defer or 0)).isoformat()
             r["amount"] = r2(r["amount"])
+            r["source"] = r.get("source") or "1c"
+            r["source_label"] = SOURCE_LABELS.get(r["source"], r["source"])
 
     # ---------- распределение оплат ----------
     @staticmethod
@@ -249,7 +280,12 @@ class Snap:
             o["active"] = st not in ("cancelled", "closed", "shipped")
             spec = self.specs.get(o["spec_id"])
             o["spec_ok"] = bool(spec and spec["status"] in SPEC_OK)
+            o["contractor_eff"] = o.get("contractor_id") or o["customer_id"]
             o["warnings"] = self._order_warnings(o)
+        for s in self.shipments.values():
+            o = self.orders.get(s["order_id"])
+            s["contractor_id"] = o["contractor_eff"] if o else s["counterparty_id"]
+            s["curator"] = o.get("curator") if o else ""
 
     def _order_warnings(self, o):
         w = []
@@ -373,11 +409,95 @@ class Snap:
             r["paid"] = it["paid"] if it else 0.0
             r["debt"] = it["debt"] if it else r.get("net_amount", r["amount"])
 
+    # ---------- спецификации: подписание и оригиналы ----------
+    def _compute_specs(self):
+        lim = int(self.settings.get("threshold_spec_original", 14))
+        for sp in self.specs.values():
+            sp["original_missing"] = sp["status"] == "signed" and not sp.get("original_date")
+            days = (self.today - d(sp["signed_date"])).days if sp.get("signed_date") else None
+            sp["original_wait_days"] = days if sp["original_missing"] else None
+            sp["original_overdue"] = bool(sp["original_missing"] and days is not None and days > lim
+                                          and sp["signed_date"] >= self.docs_from)
+
+    # ---------- перемещения ----------
+    def _compute_transfers(self):
+        for t in self.transfers.values():
+            t["lines"] = []
+        for l in self.transfer_lines:
+            t = self.transfers.get(l["transfer_id"])
+            if t:
+                t["lines"].append(l)
+        for t in self.transfers.values():
+            t["status_label"] = TRANSFER_STATUSES.get(t["status"], t["status"])
+            t["total_qty"] = sum(l["qty"] for l in t["lines"])
+            t["total_received"] = sum((l["qty_received"] or 0) for l in t["lines"]) if t["status"] == "received" else 0.0
+            t["ttn_missing"] = not (t.get("ttn_no") and t.get("ttn_date"))
+            t["days_in_transit"] = (self.today - d(t["date"])).days if t["status"] == "transit" else None
+
+    # ---------- фактический остаток: снимок 1С + движения после него ----------
+    def _after_snap(self, wid, doc_date, created_at=None):
+        """Документ не учтён в снимке остатков 1С: дата позже даты загрузки,
+        или та же дата, но внесён в приложении после загрузки."""
+        at = self.snap_at.get(wid)
+        if not at:
+            return True
+        if doc_date > at[:10]:
+            return True
+        return bool(doc_date == at[:10] and created_at and created_at >= at)
+
+    def _compute_on_hand(self):
+        self.moves = []
+
+        def move(wid, pid, q, kind, when, created, doc, link):
+            if wid is None or not when:
+                return
+            m = dict(warehouse_id=wid, product_id=pid, qty=q, kind=kind, date=when, doc=doc, link=link)
+            m["counted"] = self._after_snap(wid, when, created)
+            self.moves.append(m)
+
+        for l in self.shipment_lines:
+            s = self.shipments.get(l["shipment_id"])
+            if s:
+                move(s["warehouse_id"], l["product_id"], -l["qty"], "shipment", s["doc_date"],
+                     s.get("created_at") if s["source"] == "manual" else None,
+                     f"Отгрузка {s['doc_no']}", f"#/shipments/{s['id']}")
+        for l in self.receipt_lines:
+            r = self.receipts.get(l["receipt_id"])
+            if r:
+                move(r["warehouse_id"], l["product_id"], l["qty"], "receipt", r["doc_date"],
+                     r.get("created_at") if r["source"] == "manual" else None,
+                     f"Приход {r['doc_no']}", f"#/receipts/{r['id']}")
+        for t in self.transfers.values():
+            if t["status"] == "cancelled":
+                continue
+            for l in t["lines"]:
+                move(t["from_wh"], l["product_id"], -l["qty"], "transfer_out", t["date"], t.get("created_at"),
+                     f"Перемещение {t['number']}", f"#/transfers/{t['id']}")
+                if t["status"] == "received":
+                    move(t["to_wh"], l["product_id"], l["qty_received"] or 0, "transfer_in", t["received_date"],
+                         t.get("received_at"), f"Перемещение {t['number']}", f"#/transfers/{t['id']}")
+        self.on_hand = defaultdict(float)
+        for k, q in self.stock.items():
+            self.on_hand[k] += q
+        for m in self.moves:
+            if m["counted"]:
+                self.on_hand[(m["warehouse_id"], m["product_id"])] += m["qty"]
+
     # ---------- остатки ----------
-    def _compute_stock(self):
-        cell = lambda: dict(on_hand=0.0, reserved=0.0, demand=0.0, expected=0.0)
+    CELL_KEYS = ("on_hand", "reserved", "demand", "expected", "expected_ok", "delayed", "in_transit",
+                 "shipped", "received", "moved_in", "moved_out")
+
+    def default_period(self):
+        return self.today.replace(day=1).isoformat(), self.today.isoformat()
+
+    def _compute_stock(self, date_from=None, date_to=None):
+        if not date_from or not date_to:
+            df, dt = self.default_period()
+            date_from, date_to = date_from or df, date_to or dt
+        self.period = (date_from, date_to)
+        cell = lambda: {k: 0.0 for k in self.CELL_KEYS}
         grid = defaultdict(cell)
-        for (w, p), q in self.stock.items():
+        for (w, p), q in self.on_hand.items():
             grid[(w, p)]["on_hand"] += q
         for o in self.orders.values():
             if o["eff_status"] == "cancelled":
@@ -389,7 +509,17 @@ class Snap:
         for p in self.pos.values():
             for l in p["lines"]:
                 if l["expected"] > EPS:
-                    grid[(p["warehouse_id"], l["product_id"])]["expected"] += l["expected"]
+                    c = grid[(p["warehouse_id"], l["product_id"])]
+                    c["expected"] += l["expected"]
+                    c["delayed" if p["late"] else "expected_ok"] += l["expected"]
+        for t in self.transfers.values():
+            if t["status"] == "transit":
+                for l in t["lines"]:
+                    grid[(t["to_wh"], l["product_id"])]["in_transit"] += l["qty"]
+        field = {"shipment": "shipped", "receipt": "received", "transfer_in": "moved_in", "transfer_out": "moved_out"}
+        for m in self.moves:
+            if date_from <= m["date"] <= date_to:
+                grid[(m["warehouse_id"], m["product_id"])][field[m["kind"]]] += abs(m["qty"])
         self.stock_rows = []
         for pid, prod in self.products.items():
             per_wh = []
@@ -413,15 +543,45 @@ class Snap:
     @staticmethod
     def _derive(c):
         r = dict(c)
-        r["available"] = c["on_hand"] - c["reserved"]
+        r["available"] = c["on_hand"] - c["reserved"]                     # «Свободно»
         r["free_after"] = r["available"] - c["demand"]
-        r["forecast"] = r["free_after"] + c["expected"]
+        r["forecast"] = r["free_after"] + c["expected"] + c["in_transit"]
+        r["shortage"] = max(0.0, c["reserved"] + c["demand"] - c["on_hand"])   # «Не хватает»
+        r["shortage_after"] = max(0.0, -r["forecast"])                        # «Не хватает с учётом приходов»
         r["deficit"] = r["free_after"] < -EPS and r["forecast"] < -EPS
         return r
 
+    def stock_table(self, date_from=None, date_to=None):
+        self._compute_stock(date_from, date_to)
+        return self.stock_rows
+
+    def product_card(self, pid, date_from=None, date_to=None):
+        rows_ = self.stock_table(date_from, date_to)
+        r = next((x for x in rows_ if x["product_id"] == pid), None)
+        if not r:
+            return None
+        cp = lambda i: self.cps.get(i, {}).get("name")
+        reserves = []
+        for o in self.orders.values():
+            if not o["active"]:
+                continue
+            for l in o["lines"]:
+                if l["product_id"] == pid and (l["reserved_eff"] > EPS or l["unreserved"] > EPS):
+                    reserves.append(dict(warehouse_id=o["warehouse_id"], warehouse=self.warehouses.get(o["warehouse_id"], {}).get("name"),
+                                         order_id=o["id"], number=o["number"], customer=cp(o["customer_id"]),
+                                         contractor=cp(o["contractor_eff"]), curator=o.get("curator") or "",
+                                         desired_date=o["desired_date"], reserved=l["reserved_eff"], unreserved=l["unreserved"]))
+        reserves.sort(key=lambda x: (x["desired_date"] is None, x["desired_date"] or "", x["number"]))
+        f, t = self.period
+        moves = [dict(m, warehouse=self.warehouses.get(m["warehouse_id"], {}).get("name"))
+                 for m in self.moves if m["product_id"] == pid and f <= m["date"] <= t]
+        moves.sort(key=lambda m: m["date"], reverse=True)
+        return dict(r, product=self.products[pid], reserves=reserves, moves=moves, period=dict(date_from=f, date_to=t),
+                    snap_at={self.warehouses[w]["name"]: a for w, a in self.snap_at.items() if w in self.warehouses})
+
     def available_for(self, warehouse_id, product_id, exclude_line_id=None):
-        """Доступно к резерву на складе (на складе − резерв других строк)."""
-        on_hand = self.stock.get((warehouse_id, product_id), 0.0)
+        """Доступно к резерву на складе (фактический остаток − резерв других строк)."""
+        on_hand = self.on_hand.get((warehouse_id, product_id), 0.0)
         reserved = 0.0
         for o in self.orders.values():
             if o["warehouse_id"] != warehouse_id or o["eff_status"] == "cancelled":
@@ -456,6 +616,40 @@ class Snap:
                             estimated=estimated))
         return out
 
+    # ---------- дополнительные расходы ----------
+    def _compute_expenses(self):
+        self.expenses = []
+        for e in self.manual_expenses:
+            self.expenses.append(dict(e, source="manual", transfer_id=None))
+        for t in self.transfers.values():
+            if t["status"] != "cancelled" and (t["delivery_cost"] or 0) > EPS:
+                self.expenses.append(dict(id=None, transfer_id=t["id"], date=t["date"], type="transfer_delivery",
+                                          amount=t["delivery_cost"], warehouse_id=t["to_wh"], order_id=t["order_id"],
+                                          doc_no=t.get("ttn_no") or t["number"], doc_date=t.get("ttn_date"),
+                                          comment=f"Перемещение {t['number']}", source="transfer"))
+        for e in self.expenses:
+            e["type_label"] = EXPENSE_TYPES.get(e["type"], e["type"])
+        by_order = defaultdict(float)
+        for e in self.expenses:
+            if e["order_id"]:
+                by_order[e["order_id"]] += e["amount"]
+        for o in self.orders.values():
+            o["expenses_total"] = r2(by_order.get(o["id"], 0.0))
+            o["plan_profit_after"] = r2(o["plan_profit"] - o["expenses_total"])
+
+    def expenses_in(self, date_from, date_to):
+        return [e for e in self.expenses if date_from <= e["date"] <= date_to]
+
+    def expenses_summary(self, date_from, date_to):
+        items = self.expenses_in(date_from, date_to)
+        by_type = OrderedDict((k, 0.0) for k in EXPENSE_TYPES)
+        for e in items:
+            by_type[e["type"]] = by_type.get(e["type"], 0.0) + e["amount"]
+        return dict(total=r2(sum(e["amount"] for e in items)),
+                    by_type=[dict(type=k, label=EXPENSE_TYPES.get(k, k), amount=r2(v)) for k, v in by_type.items() if v],
+                    linked=r2(sum(e["amount"] for e in items if e["order_id"])),
+                    general=r2(sum(e["amount"] for e in items if not e["order_id"])))
+
     def dashboard(self, date_from, date_to):
         lines = [x for x in self.shipment_profit_lines() if date_from <= x["date"] <= date_to]
         profit_calc = r2(sum(x["profit_calc"] for x in lines))
@@ -465,7 +659,7 @@ class Snap:
         revenue = r2(sum(x["revenue"] for x in lines))
         recv = [s for s in self.shipments.values() if s["debt"] > EPS]
         sup = [i for i in self.supplier_items if i["counted"] and i["debt"] > EPS]
-        return dict(
+        res = dict(
             date_from=date_from, date_to=date_to, revenue=revenue,
             profit_calc=profit_calc, profit_1c=profit_1c,
             profit_1c_coverage=len(with_1c), profit_lines=len(lines),
@@ -478,6 +672,13 @@ class Snap:
             payable_overdue=r2(sum(i["debt"] for i in sup if i["overdue"])),
             supplier_advance=r2(sum(self.supplier_advance.values())),
         )
+        res.update(self._dash_expenses(date_from, date_to, profit_calc))
+        return res
+
+    def _dash_expenses(self, date_from, date_to, profit_calc):
+        ex = self.expenses_summary(date_from, date_to)
+        return dict(expenses_total=ex["total"], expenses_by_type=ex["by_type"],
+                    profit_after=r2(profit_calc - ex["total"]))
 
     # ---------- «Требует внимания» ----------
     def attention(self, role=None):
@@ -593,6 +794,53 @@ class Snap:
                     f"Поступление {r['doc_no']} от {fmt(r['doc_date'])} ({cp(r['counterparty_id'])}) не привязано к заказу",
                     f"#/receipts/{r['id']}", r["doc_date"])
 
+        # ---------- документы отгрузок (с даты docs_control_from) ----------
+        warn = int(st.get("threshold_esf_warn", 3))
+        for s in self.shipments.values():
+            if not s["docs_controlled"]:
+                continue
+            who = cp(s["counterparty_id"])
+            if s["contractor_id"] and s["contractor_id"] != s["counterparty_id"]:
+                who += f" / подрядчик {cp(s['contractor_id'])}"
+            name = f"Отгрузка {s['doc_no']} от {fmt(s['doc_date'])} ({who})"
+            link = f"#/shipments/{s['id']}"
+            if s["source"] == "1c" and ("Доверенность" in s["docs_missing"] or "ТТН" in s["docs_missing"]):
+                miss = ", ".join(x for x in s["docs_missing"] if x in ("Доверенность", "ТТН"))
+                add("Отгрузки без доверенности или ТТН", "red", ["sales", "director"], f"{name}: нет — {miss}", link, s["doc_date"])
+            if "Накладная" in s["docs_missing"] and d(s["doc_date"]) <= t:
+                late = d(s["doc_date"]) < t
+                add("Не выставлена накладная", "red" if late else "orange", ["sales", "director"],
+                    f"{name}: накладная не выставлена" + (f", прошло {(t - d(s['doc_date'])).days} дн." if late else ", выставить сегодня"),
+                    link, s["doc_date"])
+            if "ЭСФ" in s["docs_missing"]:
+                left = (d(s["esf_due"]) - t).days
+                if left < 0:
+                    add("ЭСФ: срок прошёл", "red", ["sales", "director"],
+                        f"{name}: ЭСФ не выписана, срок {fmt(s['esf_due'])} прошёл {-left} дн. назад", link, s["esf_due"])
+                elif left <= warn:
+                    add("ЭСФ: скоро срок", "orange", ["sales", "director"],
+                        f"{name}: выписать ЭСФ до {fmt(s['esf_due'])} (осталось {left} дн.)", link, s["esf_due"])
+
+        for sp in self.specs.values():
+            if sp["original_overdue"]:
+                mgr = "sales" if sp["kind"] == "customer" else "supply"
+                add("Не возвращены оригиналы спецификаций", "orange", [mgr, "director"],
+                    f"Спецификация {sp['number']} ({cp(sp['counterparty_id'])}): подписана {fmt(sp['signed_date'])}, "
+                    f"оригинал не получен {sp['original_wait_days']} дн.", f"#/specs/{sp['id']}", sp["signed_date"])
+
+        for tr in self.transfers.values():
+            if tr["status"] == "cancelled":
+                continue
+            route_ = f"{self.warehouses.get(tr['from_wh'], {}).get('name')} → {self.warehouses.get(tr['to_wh'], {}).get('name')}"
+            if tr["ttn_missing"]:
+                add("Перемещения без ТТН", "orange", ["supply", "director"],
+                    f"Перемещение {tr['number']} от {fmt(tr['date'])} ({route_}): нет номера или даты ТТН",
+                    f"#/transfers/{tr['id']}", tr["date"])
+            if tr["status"] == "transit" and tr["days_in_transit"] > 7:
+                add("Перемещения в пути", "orange", ["supply", "director"],
+                    f"Перемещение {tr['number']} ({route_}) в пути {tr['days_in_transit']} дн.",
+                    f"#/transfers/{tr['id']}", tr["date"])
+
         for kind, label in (("stock", "Остатки"), ("sales", "Реализации"), ("receipts", "Поступления")):
             last = self.last_import(kind)
             lim = int(st["threshold_import_stale"])
@@ -616,10 +864,58 @@ class Snap:
 
 BLOCK_ORDER = [
     "Просроченная дебиторка", "Просроченные оплаты поставщикам", "Опаздывающие приходы", "Дефицит под заявки",
-    "Просроченные отгрузки", "Неподписанные спецификации", "Отгрузка/приход без спецификации",
-    "Истекает спецификация", "Дебиторка скоро", "Оплаты поставщикам на неделе", "Ниже минимума",
+    "Просроченные отгрузки", "Отгрузки без доверенности или ТТН", "Не выставлена накладная", "ЭСФ: срок прошёл",
+    "Неподписанные спецификации", "Отгрузка/приход без спецификации",
+    "Истекает спецификация", "ЭСФ: скоро срок", "Дебиторка скоро", "Оплаты поставщикам на неделе", "Ниже минимума",
+    "Не возвращены оригиналы спецификаций", "Перемещения без ТТН", "Перемещения в пути",
     "Новые заявки без движения", "Несопоставленные данные 1С", "Импорт устарел",
 ]
+
+
+def auto_cover(con, user_id, warehouse_ids=None):
+    """Резервирует свободный фактический остаток склада под строки активных заявок с потребностью без резерва.
+
+    Порядок: желаемая дата отгрузки (пустая — в конце), дата заявки, номер, позиция строки.
+    Вызывается после прихода, импорта остатков/поступлений и приёмки перемещения (только по складу-получателю).
+    Не делает commit — его выполняет вызывающий код. Возвращает список выполненных резервирований.
+    """
+    if not int(get_settings(con).get("auto_reserve_on_receipt", 1) or 0):
+        return []
+    s = Snap(con)
+    whs = set(s.warehouses) if warehouse_ids is None else {int(w) for w in warehouse_ids if w}
+    free = defaultdict(float)
+    for k, q in s.on_hand.items():
+        free[k] += q
+    for o in s.orders.values():
+        if o["eff_status"] != "cancelled":
+            for l in o["lines"]:
+                free[(o["warehouse_id"], l["product_id"])] -= l["reserved_eff"]
+    cands = [(o, l) for o in s.orders.values() if o["active"] and o["warehouse_id"] in whs
+             for l in o["lines"] if l["unreserved"] > EPS]
+    cands.sort(key=lambda x: (not x[0]["desired_date"], x[0]["desired_date"] or "", x[0]["date"], x[0]["number"],
+                              x[1]["pos"] or 0, x[1]["id"]))
+    ts = now_ts()
+    done = []
+    for o, l in cands:
+        k = (o["warehouse_id"], l["product_id"])
+        if free[k] <= EPS:
+            continue
+        take = min(free[k], l["unreserved"])
+        free[k] -= take
+        l["reserved_eff"] += take
+        l["unreserved"] -= take
+        con.execute("UPDATE order_lines SET reserved_qty=? WHERE id=?", (l["shipped"] + l["reserved_eff"], l["id"]))
+        prod, wh = s.products[l["product_id"]], s.warehouses[o["warehouse_id"]]
+        text = f"Автоматически по приходу: {prod['name']} +{qty(take)} {prod['unit']} ({wh['name']})"
+        con.execute("INSERT INTO history(at, user_id, entity, entity_id, field, old, new) VALUES(?,?,?,?,?,?,?)",
+                    (ts, user_id, "order", o["id"], "auto_reserve", "", text))
+        if o["status"] in ("new", "calc", "spec"):
+            con.execute("UPDATE orders SET status='reserve', status_changed_at=? WHERE id=?", (ts, o["id"]))
+            con.execute("INSERT INTO history(at, user_id, entity, entity_id, field, old, new) VALUES(?,?,?,?,?,?,?)",
+                        (ts, user_id, "order", o["id"], "status", ORDER_STATUSES[o["status"]], ORDER_STATUSES["reserve"]))
+            o["status"] = "reserve"
+        done.append(dict(order_id=o["id"], number=o["number"], product_id=l["product_id"], qty=take, warehouse_id=o["warehouse_id"]))
+    return done
 
 
 def fmt(s):
