@@ -11,7 +11,7 @@ PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"
 
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(os.path.join(OUT, "py"))
-for f in ("db.py", "logic.py", "importer.py", "server.py", "demo.py"):
+for f in ("db.py", "logic.py", "importer.py", "xlsx_writer.py", "server.py", "demo.py"):
     shutil.copy(os.path.join(APP, f), os.path.join(OUT, "py", f))
 for f in ("app.js", "style.css"):
     shutil.copy(os.path.join(APP, "static", f), os.path.join(OUT, f))
