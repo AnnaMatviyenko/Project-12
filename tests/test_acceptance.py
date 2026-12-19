@@ -224,9 +224,12 @@ class Acceptance(unittest.TestCase):
         sales_blocks = {i["block"] for i in c2.get("/api/attention")}
         self.assertNotIn("Опаздывающие приходы", sales_blocks)
         self.assertNotIn("Ниже минимума", sales_blocks)
-        # продажник не может менять закуп
-        r = c2.call("PUT", f"/api/products/{self.p1}", {"code": "A-1", "name": "Кабель", "purchase_price": 1, "markup": 20}, ok=False)
-        self.assertEqual(r["_status"], 403)
+        # менеджер по продажам сам заводит позицию с закупом и ценой продажи (код — автоматически)
+        r = c2.post("/api/products", {"name": "Кабель от продажника", "purchase_price": 100, "sale_price": 130})
+        p = next(x for x in c2.get("/api/products") if x["id"] == r["id"])
+        self.assertTrue(p["code"])
+        self.assertAlmostEqual(p["markup"], 30, places=2)
+        self.assertAlmostEqual(p["sale_price"], 130, places=2)
         c.put(f"/api/specs/{sp}", {"kind": "customer", "counterparty_id": self.cust, "number": "СП-неподп", "status": "signed"})
         self.assertNotIn("Неподписанные спецификации", {i["block"] for i in self.attention()})
 
@@ -711,6 +714,94 @@ class Features(unittest.TestCase):
         self.assertIn("ТОО Бета-Монтаж", "".join(z.read(n).decode() for n in z.namelist() if n.startswith("xl/worksheets")))
         o2 = self.order(self.W3, [(p, 1)])
         self.assertEqual(c.get(f"/api/orders/{o2}")["contractor_id"], self.A)
+
+
+
+class Projects(unittest.TestCase):
+    """Несколько проектов: у каждого своя номенклатура, цены, контрагенты и документы; пользователи общие."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.saved = (server.CON, server.CORE_PATH, dict(server.PROJECT_CONS))
+        server.PROJECT_CONS.clear()
+        server.open_db(os.path.join(cls.tmp, "proj.db"))
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        cls.d = Client(cls.base)
+        cls.d.post("/api/login", {"login": "director", "password": db.DEFAULT_PASSWORD})
+        cls.s = Client(cls.base)
+        cls.s.post("/api/login", {"login": "sales", "password": db.DEFAULT_PASSWORD})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        for c in server.PROJECT_CONS.values():
+            c.close()
+        server.PROJECT_CONS.clear()
+        server.CON, server.CORE_PATH = cls.saved[0], cls.saved[1]
+        server.PROJECT_CONS.update(cls.saved[2])
+
+    def test_projects(self):
+        d, s = self.d, self.s
+        meta = d.get("/api/meta")
+        self.assertEqual([p["name"] for p in meta["projects"]], [db.MAIN_PROJECT_NAME])
+        self.assertEqual(meta["project"]["id"], 1)
+        # в основном проекте — своя позиция и цена
+        d.post("/api/products", {"code": "X-1", "name": "Кабель", "purchase_price": 100, "markup": 20})
+        # менеджер не может создать проект
+        r = s.call("POST", "/api/projects", {"name": "Чужой"}, ok=False)
+        self.assertEqual(r["_status"], 403)
+        # руководитель создаёт проект с копией номенклатуры — и сразу в него переключается
+        pid = d.post("/api/projects", {"name": "Объект Б", "copy_catalog": True})["id"]
+        self.assertEqual(d.get("/api/meta")["project"]["name"], "Объект Б")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, f"proj_p{pid}.db")))
+        self.assertEqual([w["name"] for w in d.get("/api/warehouses")], ["Склад 1", "Склад 2", "Склад 3"])
+        p2 = next(p for p in d.get("/api/products") if p["code"] == "X-1")
+        # в новом проекте своё ценообразование: меняем цену — основной проект не затронут
+        d.put(f"/api/products/{p2['id']}", {"code": "X-1", "name": "Кабель", "purchase_price": 150, "sale_price": 300})
+        self.assertAlmostEqual(next(p for p in d.get("/api/products") if p["code"] == "X-1")["markup"], 100, places=2)
+        # менеджер (в своей сессии всё ещё основной проект) видит старую цену и сам заводит контрагента
+        self.assertEqual(s.get("/api/meta")["project"]["id"], 1)
+        self.assertEqual(next(p for p in s.get("/api/products") if p["code"] == "X-1")["purchase_price"], 100)
+        s.post("/api/counterparties", {"name": "ТОО Только в основном", "type": "supplier"})
+        # менеджер переключается в проект Б — контрагента основного проекта там нет
+        s.post(f"/api/projects/{pid}/switch")
+        self.assertNotIn("ТОО Только в основном", [c["name"] for c in s.get("/api/counterparties")])
+        self.assertEqual(next(p for p in s.get("/api/products") if p["code"] == "X-1")["purchase_price"], 150)
+        # заявка в проекте Б не видна в основном
+        cust = s.post("/api/counterparties", {"name": "ТОО Заказчик Б", "type": "customer"})["id"]
+        wh = s.get("/api/warehouses")[0]["id"]
+        s.post("/api/orders", {"date": D(0), "customer_id": cust, "warehouse_id": wh, "curator": "Ли",
+                               "lines": [{"product_id": p2["id"], "qty": 2, "sale_price": 300}]})
+        self.assertEqual(len(s.get("/api/orders")), 1)
+        d.post("/api/projects/1/switch")
+        self.assertEqual(len(d.get("/api/orders")), 0)
+        # переименование — только руководитель
+        self.assertEqual(s.call("PUT", f"/api/projects/{pid}", {"name": "Х"}, ok=False)["_status"], 403)
+        d.put(f"/api/projects/{pid}", {"name": "Объект «Б»"})
+        # сводка руководителя — по каждому проекту отдельно; менеджеру недоступна
+        dash = d.get("/api/dashboard/projects")
+        self.assertEqual([x["project"] for x in dash], [db.MAIN_PROJECT_NAME, "Объект «Б»"])
+        self.assertTrue(dash[0]["current"])
+        self.assertIn("profit_calc", dash[1])
+        self.assertEqual(s.call("GET", "/api/dashboard/projects", ok=False)["_status"], 403)
+        # пользователи общие: новый пользователь сразу видит оба проекта
+        d.post("/api/users", {"login": "novik", "name": "Новик", "role": "supply", "password": "secret1"})
+        n = Client(self.base)
+        n.post("/api/login", {"login": "novik", "password": "secret1"})
+        self.assertEqual(len(n.get("/api/projects")), 2)
+        # повторное открытие базы (перезапуск сервера) сохраняет проекты и их данные
+        server.open_db(os.path.join(self.tmp, "proj.db"))
+        s2 = Client(self.base)
+        s2.post("/api/login", {"login": "sales", "password": db.DEFAULT_PASSWORD})
+        s2.post(f"/api/projects/{pid}/switch")
+        self.assertEqual(len(s2.get("/api/orders")), 1)
+        # после выхода и нового входа открывается последний выбранный проект
+        s2.post("/api/logout")
+        s2.post("/api/login", {"login": "sales", "password": db.DEFAULT_PASSWORD})
+        self.assertEqual(s2.get("/api/meta")["project"]["id"], pid)
 
 
 if __name__ == "__main__":
