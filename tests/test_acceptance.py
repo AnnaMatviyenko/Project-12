@@ -91,7 +91,7 @@ class Acceptance(unittest.TestCase):
         c.import_csv("stock", f"Склад;Код;Номенклатура;Количество\n{self.wh['name']};A-1;Кабель;100\n")
         spec = c.post("/api/specs", {"kind": "customer", "counterparty_id": self.cust, "number": "СП-1", "status": "signed",
                                      "date": D(-30), "valid_until": D(200)})["id"]
-        oid = c.post("/api/orders", {"date": D(-25), "customer_id": self.cust, "warehouse_id": self.wh["id"], "desired_date": D(-10),
+        oid = c.post("/api/orders", {"curator": "Иванов", "date": D(-25), "customer_id": self.cust, "warehouse_id": self.wh["id"], "desired_date": D(-10),
                                      "spec_id": spec, "lines": [{"product_id": self.p1, "qty": 80}]})["id"]
         o = self.order(oid)
         self.assertEqual(o["lines"][0]["sale_price"], 120.0)           # 100 × (1 + 20%)
@@ -188,7 +188,7 @@ class Acceptance(unittest.TestCase):
     def test_3_deficit(self):
         c = self.c
         # на складе 20 шт A-1 (после теста 1), минимум 10
-        oid = c.post("/api/orders", {"date": D(0), "customer_id": self.cust, "warehouse_id": self.wh["id"], "desired_date": D(7),
+        oid = c.post("/api/orders", {"curator": "Иванов", "date": D(0), "customer_id": self.cust, "warehouse_id": self.wh["id"], "desired_date": D(7),
                                      "lines": [{"product_id": self.p1, "qty": 50}]})["id"]
         r = c.post(f"/api/orders/{oid}/reserve", {"mode": "all"})
         self.assertTrue(any("не хватает" in w for w in r["warnings"]))
@@ -211,7 +211,7 @@ class Acceptance(unittest.TestCase):
         c = self.c
         sp = c.post("/api/specs", {"kind": "customer", "counterparty_id": self.cust, "number": "СП-неподп", "status": "sent",
                                    "sign_deadline": D(-1)})["id"]
-        oid = c.post("/api/orders", {"date": D(-3), "customer_id": self.cust, "warehouse_id": self.wh["id"]})["id"]
+        oid = c.post("/api/orders", {"curator": "Иванов", "date": D(-3), "customer_id": self.cust, "warehouse_id": self.wh["id"]})["id"]
         server.CON.execute("UPDATE orders SET status_changed_at=? WHERE id=?", (D(-2) + "T10:00:00", oid))
         server.CON.commit()
         att = self.attention()
@@ -333,6 +333,384 @@ class XlsxReader(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(recs, [{"warehouse": "Склад 1", "code": "A-1", "name": "", "qty": 12.5}])
         self.assertEqual(table[1][3], "2026-12-19")   # дата по стилю ячейки
+
+
+class Features(unittest.TestCase):
+    """Критерии приёмки доработок (Project2/TZ.md §13). Своя база, чтобы не зависеть от тестов MVP."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.saved = server.CON
+        server.CON = db.connect(os.path.join(cls.tmp, "f.db"))
+        db.init(server.CON)
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        c = cls.c = Client(f"http://127.0.0.1:{cls.srv.server_address[1]}")
+        c.post("/api/login", {"login": "director", "password": db.DEFAULT_PASSWORD})
+        whs = c.get("/api/warehouses")
+        cls.W1, cls.W2, cls.W3 = whs[0], whs[1], whs[2]
+        cls.A = c.post("/api/counterparties", {"name": "ТОО Альфа", "type": "customer", "deferral_days": 10})["id"]
+        cls.B = c.post("/api/counterparties", {"name": "ТОО Бета-Монтаж", "type": "customer", "deferral_days": 3})["id"]
+        cls.S = c.post("/api/counterparties", {"name": "ТОО Снаб", "type": "supplier", "deferral_days": 7})["id"]
+        cls.n = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        server.CON = cls.saved
+
+    # ---------- помощники ----------
+    def product(self, price=100, markup=50):
+        type(self).n += 1
+        code = f"F-{self.n:03d}"
+        return self.c.post("/api/products", {"code": code, "name": f"Товар {code}", "purchase_price": price, "markup": markup})["id"], code
+
+    def stock(self, rows_):
+        text = "Склад;Код;Количество\n" + "".join(f"{w['name']};{code};{q}\n" for w, code, q in rows_)
+        return self.c.import_csv("stock", text)
+
+    def order(self, wh, lines, **kw):
+        body = dict(curator="Петров", date=D(-5), customer_id=self.A, warehouse_id=wh["id"],
+                    lines=[{"product_id": p, "qty": q} for p, q in lines])
+        body.update(kw)
+        return self.c.post("/api/orders", body)["id"]
+
+    def card(self, pid, wh=None):
+        cd = self.c.get(f"/api/stock/{pid}")
+        return next(w for w in cd["warehouses"] if w["warehouse_id"] == wh["id"]) if wh else cd
+
+    def ship(self, oid, lines, ok=True, **kw):
+        body = dict(order_id=oid, doc_date=D(0), proxy_no="Д-1", proxy_date=D(-1), ttn_no="Т-1", ttn_date=D(0),
+                    lines=[{"product_id": p, "qty": q} for p, q in lines])
+        body.update(kw)
+        return self.c.call("POST", "/api/shipments", body, ok=ok)
+
+    def blocks(self, text=None):
+        return {i["block"] for i in self.c.get("/api/attention?role=all") if text is None or text in i["text"]}
+
+    DOC_BLOCKS = {"Отгрузки без доверенности или ТТН", "Не выставлена накладная", "ЭСФ: скоро срок", "ЭСФ: срок прошёл"}
+
+    def doc_blocks(self, text):
+        return self.blocks(text) & self.DOC_BLOCKS
+
+    def raw(self, path):
+        req = urllib.request.Request(self.c.base + path, headers={"Cookie": self.c.cookie})
+        with urllib.request.urlopen(req) as r:
+            return r.headers, r.read()
+
+    # ---------- 1. Куратор обязателен ----------
+    def test_01_curator_required(self):
+        p, _ = self.product()
+        r = self.c.call("POST", "/api/orders", {"date": D(0), "customer_id": self.A, "warehouse_id": self.W1["id"],
+                                                "lines": [{"product_id": p, "qty": 1}]}, ok=False)
+        self.assertEqual((r["_status"], r["error"]), (400, "Укажите фамилию куратора"))
+        oid = self.order(self.W1, [(p, 1)], curator="Сидорова")
+        o = self.c.get(f"/api/orders/{oid}")
+        self.assertEqual((o["curator"], o["contractor_id"], o["contractor"]), ("Сидорова", self.A, "ТОО Альфа"))
+        r = self.c.call("PUT", f"/api/orders/{oid}", dict(o, curator=" "), ok=False)
+        self.assertEqual(r["error"], "Укажите фамилию куратора")
+        self.c.put(f"/api/orders/{oid}", dict(o, curator="Ахметов"))
+        self.assertTrue(any(h["field"] == "curator" and h["new"] == "Ахметов" for h in self.c.get(f"/api/orders/{oid}")["history"]))
+
+    # ---------- 2. Приход на склад 2 по заказу на склад 1 ----------
+    def test_02_receipt_to_other_warehouse(self):
+        c = self.c
+        p, code = self.product()
+        self.stock([(self.W1, code, 0), (self.W2, code, 0)])
+        po = c.post("/api/pos", {"date": D(-3), "supplier_id": self.S, "warehouse_id": self.W1["id"], "expected_date": D(5),
+                                 "lines": [{"product_id": p, "qty": 50, "price": 100}]})["id"]
+        c.post(f"/api/pos/{po}/status", {"status": "ordered"})
+        o1 = self.order(self.W1, [(p, 20)])
+        o2 = self.order(self.W2, [(p, 30)])
+        self.assertEqual(self.card(p, self.W1)["expected_ok"], 50)
+        self.assertEqual(self.card(p, self.W2)["shortage"], 30)
+        r = c.post("/api/receipts", {"po_id": po, "warehouse_id": self.W2["id"], "doc_date": D(0),
+                                     "lines": [{"product_id": p, "qty": 40}]})
+        self.assertTrue(r["doc_no"].startswith("ПР-"))
+        w1, w2 = self.card(p, self.W1), self.card(p, self.W2)
+        self.assertEqual((w2["on_hand"], w2["received"], w2["reserved"], w2["available"], w2["shortage"]), (40, 40, 30, 10, 0))
+        self.assertEqual((w1["on_hand"], w1["expected_ok"], w1["shortage"]), (0, 10, 20))     # дефицит склада 1 не закрыт
+        self.assertEqual(c.get(f"/api/orders/{o2}")["total_reserved"], 30)
+        self.assertEqual(c.get(f"/api/orders/{o1}")["total_reserved"], 0)
+        self.assertEqual(c.get(f"/api/pos/{po}")["total_remaining"], 10)
+        # срок оплаты поставщику = дата + отсрочка поставщика
+        self.assertEqual(c.get(f"/api/receipts/{r['id']}")["due_date"], D(7))
+
+    # ---------- 3. auto_cover: самая ранняя желаемая дата ----------
+    def test_03_auto_cover_order(self):
+        c = self.c
+        p, code = self.product()
+        self.stock([(self.W3, code, 0)])
+        late = self.order(self.W3, [(p, 10)], desired_date=D(10), date=D(-9))
+        none_ = self.order(self.W3, [(p, 10)], date=D(-10))
+        early = self.order(self.W3, [(p, 10)], desired_date=D(3), date=D(-1))
+        c.post("/api/receipts", {"counterparty_id": self.S, "warehouse_id": self.W3["id"], "lines": [{"product_id": p, "qty": 15, "price": 100}]})
+        res = {oid: c.get(f"/api/orders/{oid}") for oid in (late, none_, early)}
+        self.assertEqual([res[x]["total_reserved"] for x in (early, late, none_)], [10, 5, 0])
+        self.assertEqual(res[early]["eff_status"], "reserve")
+        self.assertTrue(any(h["field"] == "auto_reserve" and h["new"].startswith("Автоматически по приходу") for h in res[early]["history"]))
+        # настройка отключает автоматическое резервирование
+        c.put("/api/settings", {"auto_reserve_on_receipt": 0})
+        c.post("/api/receipts", {"counterparty_id": self.S, "warehouse_id": self.W3["id"], "lines": [{"product_id": p, "qty": 5, "price": 100}]})
+        self.assertEqual(c.get(f"/api/orders/{late}")["total_reserved"], 5)
+        c.put("/api/settings", {"auto_reserve_on_receipt": 1})
+
+    # ---------- 4. Перемещение ----------
+    def test_04_transfer(self):
+        c = self.c
+        p, code = self.product(price=100, markup=50)
+        self.stock([(self.W1, code, 30), (self.W3, code, 0)])
+        oid = self.order(self.W3, [(p, 10)])
+        r = c.call("POST", "/api/transfers", {"from_wh": self.W1["id"], "to_wh": self.W1["id"], "lines": [{"product_id": p, "qty": 1}]}, ok=False)
+        self.assertEqual(r["_status"], 400)
+        r = c.call("POST", "/api/transfers", {"from_wh": self.W1["id"], "to_wh": self.W3["id"], "ttn_no": "ТТН-5",
+                                              "lines": [{"product_id": p, "qty": 1}]}, ok=False)
+        self.assertIn("вместе", r["error"])
+        t = c.post("/api/transfers", {"from_wh": self.W1["id"], "to_wh": self.W3["id"], "delivery_cost": 5000, "order_id": oid,
+                                      "lines": [{"product_id": p, "qty": 10}]})
+        self.assertTrue(t["number"].startswith("ПМ-"))
+        w1, w3 = self.card(p, self.W1), self.card(p, self.W3)
+        self.assertEqual((w1["on_hand"], w1["moved_out"]), (20, 10))
+        self.assertEqual((w3["on_hand"], w3["in_transit"], w3["shortage"], w3["shortage_after"]), (0, 10, 10, 0))
+        self.assertIn("Перемещения без ТТН", self.blocks(t["number"]))
+        r = c.call("POST", f"/api/transfers/{t['id']}/receive", {"date": D(-1)}, ok=False)
+        self.assertIn("раньше даты отправки", r["error"])
+        c.post(f"/api/transfers/{t['id']}/receive", {"date": D(0)})
+        w3 = self.card(p, self.W3)
+        self.assertEqual((w3["on_hand"], w3["in_transit"], w3["moved_in"], w3["reserved"]), (10, 0, 10, 10))   # + auto_cover
+        ex = c.get(f"/api/expenses?from={D(-1)}&to={D(0)}")
+        it = next(e for e in ex["items"] if e["transfer_id"] == t["id"])
+        self.assertEqual((it["type"], it["amount"], it["order_id"]), ("transfer_delivery", 5000, oid))
+        o = c.get(f"/api/orders/{oid}")
+        self.assertEqual(sum(e["amount"] for e in o["expenses"]), 5000)
+        self.assertEqual(o["plan_profit_after"], o["plan_profit"] - 5000)
+        # после приёмки меняются только стоимость, ТТН, заявка и комментарий
+        c.put(f"/api/transfers/{t['id']}", {"delivery_cost": 6000, "ttn_no": "ТТН-5", "ttn_date": D(0), "order_id": oid,
+                                            "to_wh": self.W2["id"], "lines": [{"product_id": p, "qty": 99}]})
+        tr = c.get(f"/api/transfers/{t['id']}")
+        self.assertEqual((tr["delivery_cost"], tr["to_wh"], tr["lines"][0]["qty"]), (6000, self.W3["id"], 10))
+        self.assertNotIn("Перемещения без ТТН", self.blocks(t["number"]))
+        self.assertEqual(c.call("POST", f"/api/transfers/{t['id']}/cancel", {}, ok=False)["_status"], 400)
+
+    # ---------- 5. Доверенность и ТТН ----------
+    def test_05_shipment_proxy_ttn(self):
+        c = self.c
+        p, code = self.product()
+        self.stock([(self.W2, code, 10)])
+        oid = self.order(self.W2, [(p, 10)])
+        self.assertEqual(self.ship(oid, [(p, 1)], ok=False, proxy_no="")["_status"], 400)
+        self.assertIn("ТТН", self.ship(oid, [(p, 1)], ok=False, ttn_no="", ttn_date="")["error"])
+        self.assertIn("вместе", self.ship(oid, [(p, 1)], ok=False, invoice_no="Н-1")["error"])
+        self.assertIn("раньше даты отгрузки", self.ship(oid, [(p, 1)], ok=False, ttn_date=D(-1))["error"])
+        self.assertTrue(self.ship(oid, [(p, 1)])["doc_no"].startswith("ОТ-"))
+        sales = ("Дата;Номер;Контрагент;Склад;Код;Количество;Цена;Заявка\n"
+                 f"{RU(0)};РН-500;ТОО Альфа;{self.W2['name']};{code};2;150;{c.get(f'/api/orders/{oid}')['number']}\n")
+        c.import_csv("sales", sales)
+        sh = next(s for s in c.get("/api/shipments") if s["doc_no"] == "РН-500")
+        self.assertEqual(sh["source"], "1c")
+        self.assertIn("Отгрузки без доверенности или ТТН", self.blocks("РН-500"))
+        r = c.call("PUT", f"/api/shipments/{sh['id']}/docs", {"ttn_no": "Т-9", "ttn_date": ""}, ok=False)
+        self.assertEqual(r["_status"], 400)
+        c.put(f"/api/shipments/{sh['id']}/docs", {"proxy_no": "Д-9", "proxy_date": D(-2), "ttn_no": "Т-9", "ttn_date": D(0)})
+        self.assertNotIn("Отгрузки без доверенности или ТТН", self.blocks("РН-500"))
+        self.assertEqual(c.get(f"/api/shipments/{sh['id']}")["docs_label"], "Накладная, ЭСФ")
+
+    # ---------- 6. ЭСФ и накладная ----------
+    def test_06_esf_deadline(self):
+        c = self.c
+        c.put("/api/settings", {"docs_control_from": D(-60)})
+        p, code = self.product()
+        self.stock([(self.W1, code, 0)])
+        oid = self.order(self.W1, [(p, 10)], date=D(-20))
+        s8 = self.ship(oid, [(p, 1)], doc_no="ЭСФ-8", doc_date=D(-8), ttn_date=D(-8))
+        s11 = self.ship(oid, [(p, 1)], doc_no="ЭСФ-11", doc_date=D(-11), ttn_date=D(-11))
+        today = self.ship(oid, [(p, 1)], doc_no="НАКЛ-0", doc_date=D(0))
+        self.assertIn("ЭСФ: скоро срок", self.blocks("ЭСФ-8"))
+        self.assertNotIn("ЭСФ: срок прошёл", self.blocks("ЭСФ-8"))
+        self.assertIn("ЭСФ: срок прошёл", self.blocks("ЭСФ-11"))
+        att = {(i["block"], i["level"]) for i in c.get("/api/attention?role=all") if "НАКЛ-0" in i["text"]}
+        self.assertIn(("Не выставлена накладная", "orange"), att)
+        att = {(i["block"], i["level"]) for i in c.get("/api/attention?role=all") if "ЭСФ-8" in i["text"]}
+        self.assertIn(("Не выставлена накладная", "red"), att)
+        c.put(f"/api/shipments/{s11['id']}/docs", {"esf_no": "ЭСФ-1", "esf_date": D(0), "invoice_no": "Н-1", "invoice_date": D(-11)})
+        self.assertEqual(self.doc_blocks("ЭСФ-11"), set())
+        self.assertTrue(c.get(f"/api/shipments/{s11['id']}")["docs_complete"])
+        # отгрузки до даты начала контроля сигналов не дают
+        c.put("/api/settings", {"docs_control_from": D(-9)})
+        self.assertEqual(self.doc_blocks("ЭСФ-11"), set())
+        self.assertIn("ЭСФ: скоро срок", self.blocks("ЭСФ-8"))
+        self.assertTrue(today)
+
+    # ---------- 7. Оригиналы спецификаций ----------
+    def test_07_spec_original(self):
+        c = self.c
+        c.put("/api/settings", {"docs_control_from": D(-60)})
+        sp = c.post("/api/specs", {"kind": "customer", "counterparty_id": self.A, "number": "СП-ОРИГ", "status": "signed", "signed_date": D(-15)})["id"]
+        self.assertIn("Не возвращены оригиналы спецификаций", self.blocks("СП-ОРИГ"))
+        sp2 = c.post("/api/specs", {"kind": "customer", "counterparty_id": self.A, "number": "СП-АВТО", "status": "signed"})["id"]
+        self.assertEqual(c.get(f"/api/specs/{sp2}")["signed_date"], D(0))       # ставится автоматически
+        self.assertNotIn("Не возвращены оригиналы спецификаций", self.blocks("СП-АВТО"))
+        c.put(f"/api/specs/{sp}", {"kind": "customer", "counterparty_id": self.A, "number": "СП-ОРИГ", "status": "signed",
+                                   "signed_date": D(-15), "original_date": D(0)})
+        self.assertNotIn("Не возвращены оригиналы спецификаций", self.blocks("СП-ОРИГ"))
+        self.assertTrue(any(x["id"] == sp and not x["original_missing"] for x in c.get("/api/specs")))
+
+    # ---------- 8. Ручной расход и прибыль после расходов ----------
+    def test_08_expense_profit(self):
+        c = self.c
+        q = f"?from={D(-30)}&to={D(0)}"
+        before = c.get("/api/dashboard" + q)
+        self.assertEqual(c.call("POST", "/api/expenses", {"date": D(0), "type": "other", "amount": 10}, ok=False)["_status"], 400)
+        self.assertEqual(c.call("POST", "/api/expenses", {"date": D(0), "type": "transfer_delivery", "amount": 10}, ok=False)["_status"], 400)
+        self.assertEqual(c.call("POST", "/api/expenses", {"date": D(0), "type": "loading", "amount": 0}, ok=False)["_status"], 400)
+        eid = c.post("/api/expenses", {"date": D(0), "type": "loading", "amount": 1000, "warehouse_id": self.W1["id"], "doc_no": "АКТ-1"})["id"]
+        after = c.get("/api/dashboard" + q)
+        self.assertEqual(after["profit_after"], before["profit_after"] - 1000)
+        self.assertEqual(after["expenses_total"], before["expenses_total"] + 1000)
+        self.assertTrue(any(t["type"] == "loading" for t in after["expenses_by_type"]))
+        c.call("DELETE", f"/api/expenses/{eid}")
+        self.assertEqual(c.get("/api/dashboard" + q)["profit_after"], before["profit_after"])
+
+    # ---------- 9. Выгрузка в Excel ----------
+    def test_09_export_xlsx(self):
+        import importer
+        import io
+        import re
+        import zipfile
+        headers, data = self.raw("/api/export.xlsx")
+        self.assertIn("spreadsheetml", headers["Content-Type"])
+        self.assertIn(f"dannye_{D(0)}.xlsx", headers["Content-Disposition"])
+        z = zipfile.ZipFile(io.BytesIO(data))
+        names = re.findall(r'<sheet name="([^"]+)"', z.read("xl/workbook.xml").decode())
+        for want in ("Номенклатура", "Контрагенты", "Склады", "Резервы по заявкам", "Заявки", "Строки заявок", "Спецификации",
+                     "Отгрузки", "Строки отгрузок", "Заказы поставщикам", "Строки заказов", "Приходы", "Строки приходов",
+                     "Перемещения", "Строки перемещений", "Оплаты", "Дебиторка", "Обязательства поставщикам", "Расходы",
+                     "Прибыль по отгрузкам", "История изменений"):
+            self.assertIn(want, names)
+        self.assertTrue(any(n.startswith("Остатки") for n in names))
+        self.assertTrue(any(n.startswith("Требует внимания") for n in names))
+        table = importer.read_xlsx(data)
+        self.assertEqual(table[0][:3], ["Код", "Наименование", "Ед."])
+        self.assertTrue(any(r[0] == "F-001" for r in table[1:]))
+        blob = b"".join(z.read(n) for n in z.namelist()).decode()
+        u = db.row(server.CON, "SELECT pw_hash, salt FROM users WHERE login='director'")
+        self.assertNotIn(u["pw_hash"], blob)
+        self.assertNotIn(u["salt"], blob)
+        self.assertNotIn("changeme", blob)
+
+    # ---------- 10. Миграция существующей базы ----------
+    def test_10_migration(self):
+        path = os.path.join(self.tmp, "old.db")
+        con = db.connect(path)
+        con.executescript(db.SCHEMA)          # схема MVP без новых колонок и таблиц
+        con.execute("INSERT INTO warehouses(name) VALUES('Склад 1')")
+        con.execute("INSERT INTO counterparties(name, type) VALUES('ТОО Старый', 'customer')")
+        con.execute("INSERT INTO products(code, name) VALUES('OLD-1', 'Старый товар')")
+        con.execute("INSERT INTO orders(number, date, customer_id, warehouse_id) VALUES('З-0100', '2026-11-01', 1, 1)")
+        con.execute("INSERT INTO stock(warehouse_id, product_id, qty) VALUES(1, 1, 7)")
+        con.execute("INSERT INTO imports(kind, at) VALUES('stock', '2026-12-10T09:00:00')")
+        con.execute("INSERT INTO shipments(doc_no, doc_date, counterparty_id, warehouse_id) VALUES('РН-1', '2026-12-01', 1, 1)")
+        con.commit()
+        self.assertNotIn("curator", {r[1] for r in con.execute("PRAGMA table_info(orders)")})
+        db.init(con)
+        db.init(con)                          # повторный запуск ничего не ломает
+        self.assertTrue({"curator", "contractor_id"} <= {r[1] for r in con.execute("PRAGMA table_info(orders)")})
+        self.assertIn("esf_date", {r[1] for r in con.execute("PRAGMA table_info(shipments)")})
+        self.assertEqual(con.execute("SELECT number FROM orders").fetchone()[0], "З-0100")
+        self.assertEqual(con.execute("SELECT at FROM stock_snap WHERE warehouse_id=1").fetchone()[0], "2026-12-10T09:00:00")
+        self.assertEqual(con.execute("SELECT source FROM shipments").fetchone()[0], "1c")
+        import logic
+        s = logic.Snap(con)
+        self.assertEqual(s.on_hand[(1, 1)], 7)          # отгрузка до снимка уже учтена в остатке 1С
+        self.assertEqual(s.orders[1]["contractor_eff"], 1)
+        con.close()
+
+    # ---------- 11. Импорт реализаций с колонками документов ----------
+    def test_11_import_shipment_docs(self):
+        c = self.c
+        p, code = self.product()
+        head = "Дата;Номер;Контрагент;Склад;Код;Количество;Цена"
+        line = f"{RU(-1)};РН-700;ТОО Альфа;{self.W1['name']};{code};1;150"
+        full = (head + ";Доверенность №;Дата доверенности;ТТН №;Дата ТТН;Накладная №;Дата накладной;ЭСФ №;Дата ЭСФ\n"
+                + line + f";Д-77;{RU(-2)};ТТН-77;{RU(-1)};Н-77;{RU(-1)};;\n")
+        c.import_csv("sales", full)
+        sh = next(s for s in c.get("/api/shipments") if s["doc_no"] == "РН-700")
+        self.assertEqual((sh["proxy_no"], sh["proxy_date"], sh["ttn_no"], sh["ttn_date"], sh["invoice_no"]),
+                         ("Д-77", D(-2), "ТТН-77", D(-1), "Н-77"))
+        c.put(f"/api/shipments/{sh['id']}/docs", {"esf_no": "ЭСФ-77", "esf_date": D(0)})
+        c.import_csv("sales", head + "\n" + line + "\n")         # повторный импорт без колонок документов
+        sh = c.get(f"/api/shipments/{sh['id']}")
+        self.assertEqual((sh["ttn_no"], sh["esf_no"], sh["docs_complete"]), ("ТТН-77", "ЭСФ-77", True))
+
+    # ---------- 12. Ручная отгрузка: две части закрывают заявку ----------
+    def test_12_manual_shipment_flow(self):
+        c = self.c
+        p, code = self.product(price=100, markup=50)
+        self.stock([(self.W2, code, 10)])
+        oid = self.order(self.W2, [(p, 10)])
+        c.post(f"/api/orders/{oid}/reserve", {"mode": "all"})
+        r = self.ship(oid, [(p, 4)])
+        o = c.get(f"/api/orders/{oid}")
+        self.assertEqual((o["total_shipped"], o["total_reserved"], o["eff_status"]), (4, 6, "partial"))
+        sh = c.get(f"/api/shipments/{r['id']}")
+        self.assertEqual((sh["amount"], sh["due_date"], sh["source"]), (600.0, D(10), "manual"))   # цена из заявки, отсрочка 10 дн.
+        self.assertEqual(self.card(p, self.W2)["on_hand"], 6)
+        bad = self.ship(oid, [(p, 7)], ok=False, doc_no="ОТ-лишнее")
+        self.assertEqual(bad["_status"], 400)
+        self.assertIn("осталось 6", bad["error"])
+        self.ship(oid, [(p, 6)], doc_no="ОТ-ВТОРАЯ")
+        o = c.get(f"/api/orders/{oid}")
+        self.assertEqual((o["total_remaining"], o["total_reserved"], o["eff_status"]), (0, 0, "shipped"))
+        self.assertEqual(self.card(p, self.W2)["on_hand"], 0)
+        # изменение и удаление пишутся в историю; с оплатой удалить нельзя
+        c.post("/api/payments", {"date": D(0), "counterparty_id": self.A, "amount": 1, "direction": "in",
+                                 "target_type": "shipment", "target_id": r["id"]})
+        self.assertEqual(c.call("DELETE", f"/api/shipments/{r['id']}", ok=False)["_status"], 400)
+        second = next(s for s in c.get("/api/shipments") if s["doc_no"] == "ОТ-ВТОРАЯ")
+        c.call("DELETE", f"/api/shipments/{second['id']}")
+        self.assertTrue(c.get(f"/api/history?entity=shipment&id={second['id']}"))
+        self.assertEqual(c.get(f"/api/orders/{oid}")["total_remaining"], 6)
+
+    # ---------- 13. Импорт не перезаписывает ручную отгрузку ----------
+    def test_13_import_keeps_manual(self):
+        c = self.c
+        p, code = self.product()
+        self.stock([(self.W1, code, 5)])
+        oid = self.order(self.W1, [(p, 5)])
+        r = self.ship(oid, [(p, 2)], doc_no="РН-800")
+        sales = f"Дата;Номер;Контрагент;Склад;Код;Количество;Цена\n{RU(0)};РН-800;ТОО Альфа;{self.W1['name']};{code};5;1\n"
+        data = base64.b64encode(sales.encode()).decode()
+        pv = c.post("/api/import/preview", {"kind": "sales", "filename": "s.csv", "data": data})
+        self.assertEqual((pv["exists_manual"], pv["new"], pv["updated"]), (1, 0, 0))
+        c.post("/api/import/apply", {"token": pv["token"]})
+        sh = c.get(f"/api/shipments/{r['id']}")
+        self.assertEqual((sh["source"], sh["lines"][0]["qty"], sh["order_id"]), ("manual", 2, oid))
+
+    # ---------- 14. Заказчик и подрядчик ----------
+    def test_14_customer_and_contractor(self):
+        c = self.c
+        p, code = self.product()
+        self.stock([(self.W3, code, 10)])
+        oid = self.order(self.W3, [(p, 8)], contractor_id=self.B, curator="Касымов")
+        c.post(f"/api/orders/{oid}/reserve", {"mode": "all"})
+        o = c.get(f"/api/orders/{oid}")
+        self.assertEqual((o["customer"], o["contractor"]), ("ТОО Альфа", "ТОО Бета-Монтаж"))
+        res = next(r for r in self.card(p)["reserves"] if r["order_id"] == oid)
+        self.assertEqual((res["customer"], res["contractor"], res["curator"]), ("ТОО Альфа", "ТОО Бета-Монтаж", "Касымов"))
+        r = self.ship(oid, [(p, 3)], doc_no="ОТ-ПОДР")
+        sh = c.get(f"/api/shipments/{r['id']}")
+        self.assertEqual((sh["counterparty_id"], sh["contractor"], sh["due_date"]), (self.A, "ТОО Бета-Монтаж", D(10)))
+        rv = c.get("/api/receivables")
+        self.assertTrue(any(x["id"] == r["id"] and x["counterparty_id"] == self.A for x in rv["items"]))
+        self.assertFalse(any(b["counterparty"] == "ТОО Бета-Монтаж" for b in rv["by_counterparty"]))
+        _, data = self.raw("/api/export.xlsx")
+        import io
+        import zipfile
+        z = zipfile.ZipFile(io.BytesIO(data))
+        self.assertIn("ТОО Бета-Монтаж", "".join(z.read(n).decode() for n in z.namelist() if n.startswith("xl/worksheets")))
+        o2 = self.order(self.W3, [(p, 1)])
+        self.assertEqual(c.get(f"/api/orders/{o2}")["contractor_id"], self.A)
 
 
 if __name__ == "__main__":
