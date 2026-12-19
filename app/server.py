@@ -1,0 +1,1238 @@
+"""HTTP-сервер: JSON API + статические файлы интерфейса. Только стандартная библиотека Python 3.8+.
+
+Запуск:  python3 app/server.py [--port 8000] [--demo]
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import traceback
+import zipfile
+from datetime import date, datetime, timedelta
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import db  # noqa: E402
+import importer  # noqa: E402
+import logic  # noqa: E402
+from db import row, rows  # noqa: E402
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+LOCK = threading.RLock()
+CON = None
+
+
+class ApiError(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+def now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def log_history(con, user, entity, eid, field, old, new):
+    if str(old) == str(new):
+        return
+    con.execute("INSERT INTO history(at, user_id, entity, entity_id, field, old, new) VALUES(?,?,?,?,?,?,?)",
+                (now(), user["id"] if user else None, entity, eid, field, "" if old is None else str(old),
+                 "" if new is None else str(new)))
+
+
+def need(cond, msg):
+    if not cond:
+        raise ApiError(msg)
+
+
+def require_role(user, *roles):
+    if user["role"] not in roles:
+        raise ApiError("Недостаточно прав для этого действия", 403)
+
+
+def next_number(con, table, prefix):
+    nums = [r[0] for r in con.execute(f"SELECT number FROM {table}")]
+    mx = 0
+    for n in nums:
+        m = re.search(r"(\d+)\s*$", n or "")
+        if m:
+            mx = max(mx, int(m.group(1)))
+    return f"{prefix}{mx + 1:04d}"
+
+
+# ===================== ROUTES =====================
+ROUTES = []
+
+
+def route(method, pattern, auth=True):
+    def deco(fn):
+        ROUTES.append((method, re.compile("^" + pattern + "$"), fn, auth))
+        return fn
+    return deco
+
+
+# ---------- auth ----------
+FAILED_LOGINS = {}   # login -> [время неудачных попыток]
+MAX_FAILS, FAIL_WINDOW = 5, 900
+
+
+@route("POST", "/api/login", auth=False)
+def api_login(con, user, body, q, h):
+    login = (body.get("login") or "").strip()
+    t = time.time()
+    fails = [x for x in FAILED_LOGINS.get(login.lower(), []) if t - x < FAIL_WINDOW]
+    if len(fails) >= MAX_FAILS:
+        raise ApiError("Слишком много неудачных попыток. Попробуйте через 15 минут.", 429)
+    u = row(con, "SELECT * FROM users WHERE login=?", (login,))
+    if not u or db.hash_pw(body.get("password") or "", u["salt"]) != u["pw_hash"]:
+        FAILED_LOGINS[login.lower()] = fails + [t]
+        raise ApiError("Неверный логин или пароль", 401)
+    FAILED_LOGINS.pop(login.lower(), None)
+    token = secrets.token_hex(24)
+    con.execute("INSERT INTO sessions(token, user_id, created) VALUES(?,?,?)", (token, u["id"], now()))
+    con.commit()
+    h.set_cookie = f"sid={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+    return {"id": u["id"], "login": u["login"], "name": u["name"], "role": u["role"]}
+
+
+@route("POST", "/api/logout")
+def api_logout(con, user, body, q, h):
+    con.execute("DELETE FROM sessions WHERE token=?", (h.token,))
+    con.commit()
+    h.set_cookie = "sid=; Path=/; Max-Age=0"
+    return {"ok": True}
+
+
+@route("GET", "/api/me")
+def api_me(con, user, body, q, h):
+    return user
+
+
+@route("POST", "/api/password")
+def api_password(con, user, body, q, h):
+    u = row(con, "SELECT * FROM users WHERE id=?", (user["id"],))
+    need(db.hash_pw(body.get("old") or "", u["salt"]) == u["pw_hash"], "Текущий пароль указан неверно")
+    new = body.get("new") or ""
+    need(len(new) >= 6, "Пароль должен быть не короче 6 символов")
+    salt = secrets.token_hex(8)
+    con.execute("UPDATE users SET pw_hash=?, salt=? WHERE id=?", (db.hash_pw(new, salt), salt, user["id"]))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- meta ----------
+@route("GET", "/api/meta")
+def api_meta(con, user, body, q, h):
+    snap_today = logic.get_today()
+    last = {k: (row(con, "SELECT MAX(at) AS at FROM imports WHERE kind=?", (k,)) or {}).get("at")
+            for k in ("stock", "sales", "receipts", "payments")}
+    return dict(
+        today=snap_today.isoformat(),
+        user=user,
+        order_statuses=logic.ORDER_STATUSES, order_manual=logic.ORDER_MANUAL,
+        po_statuses=logic.PO_STATUSES, po_manual=logic.PO_MANUAL, spec_statuses=logic.SPEC_STATUSES,
+        warehouses=rows(con, "SELECT * FROM warehouses ORDER BY name"),
+        products=rows(con, "SELECT * FROM products ORDER BY name"),
+        counterparties=rows(con, "SELECT * FROM counterparties ORDER BY name"),
+        users=rows(con, "SELECT id, login, name, role FROM users ORDER BY id"),
+        specs=rows(con, "SELECT id, kind, counterparty_id, number, status, valid_until FROM specs ORDER BY date DESC, id DESC"),
+        settings=db.get_settings(con),
+        last_import=last,
+        import_stale=_import_stale(con, snap_today),
+    )
+
+
+def _import_stale(con, today):
+    st = db.get_settings(con)
+    r = row(con, "SELECT MAX(at) AS at FROM imports WHERE kind IN ('stock','sales','receipts')")
+    if not r or not r["at"]:
+        return True
+    return logic.business_days_between(logic.d(r["at"]), today) > int(st["threshold_import_stale"])
+
+
+# ---------- справочники ----------
+def _product_out(p):
+    p = dict(p)
+    p["sale_price"] = round(p["purchase_price"] * (1 + (p["markup"] or 0) / 100), 2)
+    p["unit_profit"] = round(p["sale_price"] - p["purchase_price"], 2)
+    return p
+
+
+@route("GET", "/api/products")
+def api_products(con, user, body, q, h):
+    return [_product_out(p) for p in rows(con, "SELECT * FROM products ORDER BY name")]
+
+
+def _product_vals(body):
+    need((body.get("code") or "").strip(), "Укажите код/артикул 1С")
+    need((body.get("name") or "").strip(), "Укажите наименование")
+    return dict(code=body["code"].strip(), name=body["name"].strip(), unit=(body.get("unit") or "шт").strip(),
+                grp=(body.get("grp") or "").strip(), purchase_price=float(body.get("purchase_price") or 0),
+                markup=float(body.get("markup") or 0), min_stock=float(body.get("min_stock") or 0))
+
+
+@route("POST", "/api/products")
+def api_product_create(con, user, body, q, h):
+    v = _product_vals(body)
+    if user["role"] == "sales" and (v["purchase_price"] or v["markup"]):
+        raise ApiError("Цену закупа и наценку задают снабжение и руководитель", 403)
+    need(not row(con, "SELECT id FROM products WHERE code=?", (v["code"],)), "Позиция с таким кодом уже есть")
+    cur = con.execute("INSERT INTO products(code, name, unit, grp, purchase_price, markup, min_stock)"
+                      " VALUES(:code,:name,:unit,:grp,:purchase_price,:markup,:min_stock)", v)
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/products/(\d+)")
+def api_product_update(con, user, body, q, h, pid):
+    old = row(con, "SELECT * FROM products WHERE id=?", (pid,))
+    need(old, "Позиция не найдена")
+    v = _product_vals(body)
+    if user["role"] == "sales" and (abs(v["purchase_price"] - old["purchase_price"]) > 1e-6 or abs(v["markup"] - old["markup"]) > 1e-6):
+        raise ApiError("Цену закупа и наценку меняют снабжение и руководитель", 403)
+    dup = row(con, "SELECT id FROM products WHERE code=? AND id<>?", (v["code"], pid))
+    need(not dup, "Позиция с таким кодом уже есть")
+    log_history(con, user, "product", pid, "purchase_price", old["purchase_price"], v["purchase_price"])
+    log_history(con, user, "product", pid, "markup", old["markup"], v["markup"])
+    con.execute("UPDATE products SET code=:code, name=:name, unit=:unit, grp=:grp, purchase_price=:purchase_price,"
+                " markup=:markup, min_stock=:min_stock WHERE id=:id", dict(v, id=pid))
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/products/(\d+)")
+def api_product_delete(con, user, body, q, h, pid):
+    for t in ("order_lines", "po_lines", "shipment_lines", "receipt_lines"):
+        need(not row(con, f"SELECT 1 FROM {t} WHERE product_id=? LIMIT 1", (pid,)), "Позиция используется в документах — удалить нельзя")
+    con.execute("DELETE FROM stock WHERE product_id=?", (pid,))
+    con.execute("DELETE FROM products WHERE id=?", (pid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("GET", "/api/counterparties")
+def api_cps(con, user, body, q, h):
+    return rows(con, "SELECT * FROM counterparties ORDER BY name")
+
+
+def _cp_vals(body):
+    need((body.get("name") or "").strip(), "Укажите наименование")
+    need(body.get("type") in ("customer", "supplier", "both"), "Укажите тип контрагента")
+    return dict(name=body["name"].strip(), type=body["type"], deferral_days=int(body.get("deferral_days") or 0),
+                contact=(body.get("contact") or "").strip())
+
+
+@route("POST", "/api/counterparties")
+def api_cp_create(con, user, body, q, h):
+    v = _cp_vals(body)
+    need(not row(con, "SELECT id FROM counterparties WHERE name=?", (v["name"],)), "Контрагент с таким наименованием уже есть")
+    cur = con.execute("INSERT INTO counterparties(name, type, deferral_days, contact) VALUES(:name,:type,:deferral_days,:contact)", v)
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/counterparties/(\d+)")
+def api_cp_update(con, user, body, q, h, cid):
+    v = _cp_vals(body)
+    old = row(con, "SELECT * FROM counterparties WHERE id=?", (cid,))
+    need(old, "Контрагент не найден")
+    log_history(con, user, "counterparty", cid, "deferral_days", old["deferral_days"], v["deferral_days"])
+    con.execute("UPDATE counterparties SET name=:name, type=:type, deferral_days=:deferral_days, contact=:contact WHERE id=:id", dict(v, id=cid))
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/counterparties/(\d+)")
+def api_cp_delete(con, user, body, q, h, cid):
+    for t, c in (("orders", "customer_id"), ("purchase_orders", "supplier_id"), ("shipments", "counterparty_id"),
+                 ("receipts", "counterparty_id"), ("payments", "counterparty_id"), ("specs", "counterparty_id")):
+        need(not row(con, f"SELECT 1 FROM {t} WHERE {c}=? LIMIT 1", (cid,)), "Контрагент используется в документах — удалить нельзя")
+    con.execute("DELETE FROM counterparties WHERE id=?", (cid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("GET", "/api/warehouses")
+def api_whs(con, user, body, q, h):
+    return rows(con, "SELECT * FROM warehouses ORDER BY name")
+
+
+@route("POST", "/api/warehouses")
+def api_wh_create(con, user, body, q, h):
+    name = (body.get("name") or "").strip()
+    need(name, "Укажите наименование склада")
+    cur = con.execute("INSERT INTO warehouses(name) VALUES(?)", (name,))
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/warehouses/(\d+)")
+def api_wh_update(con, user, body, q, h, wid):
+    name = (body.get("name") or "").strip()
+    need(name, "Укажите наименование склада")
+    con.execute("UPDATE warehouses SET name=? WHERE id=?", (name, wid))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- спецификации ----------
+@route("GET", "/api/specs")
+def api_specs(con, user, body, q, h):
+    s = logic.Snap(con)
+    out = []
+    for sp in sorted(s.specs.values(), key=lambda x: (x["date"] or "", x["id"]), reverse=True):
+        x = dict(sp)
+        x["counterparty"] = s.cps.get(sp["counterparty_id"], {}).get("name")
+        docs = [o for o in s.orders.values() if o["spec_id"] == sp["id"]] if sp["kind"] == "customer" else \
+               [p for p in s.pos.values() if p["spec_id"] == sp["id"]]
+        x["docs_total"] = len(docs)
+        x["docs_active"] = sum(1 for o in docs if o["active"])
+        x["sign_overdue"] = (sp["status"] not in ("signed", "not_required", "annulled") and bool(sp["sign_deadline"])
+                             and logic.d(sp["sign_deadline"]) < s.today)
+        x["expired"] = bool(sp["valid_until"]) and logic.d(sp["valid_until"]) < s.today
+        out.append(x)
+    return out
+
+
+@route("GET", r"/api/specs/(\d+)")
+def api_spec(con, user, body, q, h, sid):
+    s = logic.Snap(con)
+    sp = s.specs.get(sid)
+    need(sp, "Спецификация не найдена")
+    x = dict(sp)
+    x["counterparty"] = s.cps.get(sp["counterparty_id"], {}).get("name")
+    if sp["kind"] == "customer":
+        x["docs"] = [dict(id=o["id"], number=o["number"], date=o["date"], status=logic.ORDER_STATUSES[o["eff_status"]],
+                          amount=o["amount"], link=f"#/orders/{o['id']}") for o in s.orders.values() if o["spec_id"] == sid]
+    else:
+        x["docs"] = [dict(id=p["id"], number=p["number"], date=p["date"], status=logic.PO_STATUSES[p["eff_status"]],
+                          amount=p["amount"], link=f"#/pos/{p['id']}") for p in s.pos.values() if p["spec_id"] == sid]
+    x["history"] = _history(con, "spec", sid)
+    return x
+
+
+def _spec_vals(body):
+    need(body.get("kind") in ("customer", "supplier"), "Укажите тип спецификации")
+    need(body.get("counterparty_id"), "Укажите контрагента")
+    need((body.get("number") or "").strip(), "Укажите номер")
+    need(body.get("status", "draft") in logic.SPEC_STATUSES, "Неверный статус")
+    return dict(kind=body["kind"], counterparty_id=int(body["counterparty_id"]), number=body["number"].strip(),
+                date=body.get("date") or None, valid_until=body.get("valid_until") or None,
+                sign_deadline=body.get("sign_deadline") or None, status=body.get("status") or "draft",
+                comment=body.get("comment") or "")
+
+
+@route("POST", "/api/specs")
+def api_spec_create(con, user, body, q, h):
+    v = _spec_vals(body)
+    cur = con.execute("INSERT INTO specs(kind, counterparty_id, number, date, valid_until, sign_deadline, status, comment)"
+                      " VALUES(:kind,:counterparty_id,:number,:date,:valid_until,:sign_deadline,:status,:comment)", v)
+    log_history(con, user, "spec", cur.lastrowid, "status", "", logic.SPEC_STATUSES[v["status"]])
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/specs/(\d+)")
+def api_spec_update(con, user, body, q, h, sid):
+    old = row(con, "SELECT * FROM specs WHERE id=?", (sid,))
+    need(old, "Спецификация не найдена")
+    v = _spec_vals(body)
+    log_history(con, user, "spec", sid, "status", logic.SPEC_STATUSES[old["status"]], logic.SPEC_STATUSES[v["status"]])
+    con.execute("UPDATE specs SET kind=:kind, counterparty_id=:counterparty_id, number=:number, date=:date, valid_until=:valid_until,"
+                " sign_deadline=:sign_deadline, status=:status, comment=:comment WHERE id=:id", dict(v, id=sid))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- заявки ----------
+def _order_out(s, o, full=False):
+    x = {k: v for k, v in o.items() if k != "lines" or full}
+    x["customer"] = s.cps.get(o["customer_id"], {}).get("name")
+    x["warehouse"] = s.warehouses.get(o["warehouse_id"], {}).get("name")
+    x["manager"] = s.users.get(o["manager_id"], {}).get("name")
+    sp = s.specs.get(o["spec_id"])
+    x["spec"] = f"{sp['number']} ({logic.SPEC_STATUSES[sp['status']]})" if sp else None
+    x["status_label"] = logic.ORDER_STATUSES[o["eff_status"]]
+    x["overdue_ship"] = bool(o["active"] and o["desired_date"] and logic.d(o["desired_date"]) < s.today and o["total_remaining"] > 0)
+    if full:
+        for l in x["lines"]:
+            p = s.products.get(l["product_id"], {})
+            l["product"] = p.get("name")
+            l["code"] = p.get("code")
+            l["unit"] = p.get("unit")
+            l["current_purchase"] = p.get("purchase_price")
+            l["calc_price"] = round(l["purchase_price"] * (1 + (p.get("markup") or 0) / 100), 2)
+            l["available"] = s.available_for(o["warehouse_id"], l["product_id"], exclude_line_id=l["id"])
+        x["shipments"] = [_shipment_out(s, s.shipments[i]) for i in o["shipment_ids"]]
+        x["payments"] = [dict(p, counterparty=x["customer"]) for p in s.payments
+                         if p["target_type"] == "order" and p["target_id"] == o["id"]]
+    return x
+
+
+@route("GET", "/api/orders")
+def api_orders(con, user, body, q, h):
+    s = logic.Snap(con)
+    return [_order_out(s, o) for o in sorted(s.orders.values(), key=lambda o: (o["date"], o["id"]), reverse=True)]
+
+
+@route("GET", r"/api/orders/(\d+)")
+def api_order(con, user, body, q, h, oid):
+    s = logic.Snap(con)
+    o = s.orders.get(oid)
+    need(o, "Заявка не найдена")
+    x = _order_out(s, o, full=True)
+    x["history"] = _history(con, "order", oid)
+    return x
+
+
+def _set_order_status(con, user, oid, old, new):
+    if old == new:
+        return
+    con.execute("UPDATE orders SET status=?, status_changed_at=? WHERE id=?", (new, now(), oid))
+    log_history(con, user, "order", oid, "status", logic.ORDER_STATUSES.get(old, old), logic.ORDER_STATUSES[new])
+
+
+def _save_order_lines(con, oid, lines):
+    existing = {l["id"]: l for l in rows(con, "SELECT * FROM order_lines WHERE order_id=?", (oid,))}
+    keep = set()
+    for i, l in enumerate(lines):
+        pid = int(l.get("product_id") or 0)
+        need(pid, f"Строка {i + 1}: выберите позицию")
+        qty = float(l.get("qty") or 0)
+        need(qty > 0, f"Строка {i + 1}: количество должно быть больше нуля")
+        prod = row(con, "SELECT * FROM products WHERE id=?", (pid,))
+        need(prod, f"Строка {i + 1}: позиция не найдена")
+        lid = int(l["id"]) if l.get("id") else None
+        ex = existing.get(lid)
+        if ex and ex["product_id"] == pid:
+            pp = ex["purchase_price"]
+        else:
+            pp = prod["purchase_price"]
+        sp = l.get("sale_price")
+        sp = float(sp) if sp not in (None, "") else round(pp * (1 + (prod["markup"] or 0) / 100), 2)
+        if ex:
+            con.execute("UPDATE order_lines SET product_id=?, qty=?, purchase_price=?, sale_price=?, pos=? WHERE id=?",
+                        (pid, qty, pp, sp, i, lid))
+            keep.add(lid)
+        else:
+            con.execute("INSERT INTO order_lines(order_id, product_id, qty, purchase_price, sale_price, pos) VALUES(?,?,?,?,?,?)",
+                        (oid, pid, qty, pp, sp, i))
+    for lid in existing:
+        if lid not in keep:
+            con.execute("DELETE FROM order_lines WHERE id=?", (lid,))
+
+
+def _order_header(body):
+    need(body.get("customer_id"), "Укажите заказчика")
+    need(body.get("warehouse_id"), "Укажите склад")
+    need(body.get("date"), "Укажите дату")
+    return dict(date=body["date"], customer_id=int(body["customer_id"]), warehouse_id=int(body["warehouse_id"]),
+                desired_date=body.get("desired_date") or None, spec_id=int(body["spec_id"]) if body.get("spec_id") else None,
+                comment=body.get("comment") or "", manager_id=int(body["manager_id"]) if body.get("manager_id") else None)
+
+
+def _auto_advance(con, user, oid):
+    o = row(con, "SELECT * FROM orders WHERE id=?", (oid,))
+    if o["status"] == "cancelled":
+        return
+    rank = {k: i for i, k in enumerate(["new", "calc", "spec", "reserve"])}
+    target = o["status"]
+    has_lines = row(con, "SELECT 1 FROM order_lines WHERE order_id=? LIMIT 1", (oid,))
+    if has_lines and rank.get(target, 9) < rank["calc"]:
+        target = "calc"
+    if o["spec_id"] and rank.get(target, 9) < rank["spec"]:
+        target = "spec"
+    _set_order_status(con, user, oid, o["status"], target)
+
+
+@route("POST", "/api/orders")
+def api_order_create(con, user, body, q, h):
+    v = _order_header(body)
+    st = db.get_settings(con)
+    number = (body.get("number") or "").strip() or next_number(con, "orders", st["order_prefix"])
+    need(not row(con, "SELECT 1 FROM orders WHERE number=?", (number,)), "Заявка с таким номером уже есть")
+    v.update(number=number, status="new", status_changed_at=now(), created_at=now())
+    v["manager_id"] = v["manager_id"] or user["id"]
+    cur = con.execute("INSERT INTO orders(number, date, customer_id, warehouse_id, desired_date, spec_id, comment, manager_id, status, status_changed_at, created_at)"
+                      " VALUES(:number,:date,:customer_id,:warehouse_id,:desired_date,:spec_id,:comment,:manager_id,:status,:status_changed_at,:created_at)", v)
+    oid = cur.lastrowid
+    log_history(con, user, "order", oid, "status", "", "Новая")
+    _save_order_lines(con, oid, body.get("lines") or [])
+    _auto_advance(con, user, oid)
+    con.commit()
+    return {"id": oid}
+
+
+@route("PUT", r"/api/orders/(\d+)")
+def api_order_update(con, user, body, q, h, oid):
+    old = row(con, "SELECT * FROM orders WHERE id=?", (oid,))
+    need(old, "Заявка не найдена")
+    v = _order_header(body)
+    number = (body.get("number") or old["number"]).strip()
+    need(not row(con, "SELECT 1 FROM orders WHERE number=? AND id<>?", (number, oid)), "Заявка с таким номером уже есть")
+    if old["spec_id"] != v["spec_id"]:
+        log_history(con, user, "order", oid, "spec_id", old["spec_id"], v["spec_id"])
+    con.execute("UPDATE orders SET number=:number, date=:date, customer_id=:customer_id, warehouse_id=:warehouse_id,"
+                " desired_date=:desired_date, spec_id=:spec_id, comment=:comment, manager_id=:manager_id WHERE id=:id",
+                dict(v, number=number, id=oid))
+    if "lines" in body:
+        _save_order_lines(con, oid, body["lines"])
+    _auto_advance(con, user, oid)
+    con.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/orders/(\d+)/status")
+def api_order_status(con, user, body, q, h, oid):
+    o = row(con, "SELECT * FROM orders WHERE id=?", (oid,))
+    need(o, "Заявка не найдена")
+    st = body.get("status")
+    need(st in logic.ORDER_MANUAL, "Этот статус выставляется автоматически по отгрузкам и оплатам")
+    _set_order_status(con, user, oid, o["status"], st)
+    if st == "cancelled":
+        con.execute("UPDATE order_lines SET reserved_qty=0 WHERE order_id=?", (oid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/orders/(\d+)/reserve")
+def api_order_reserve(con, user, body, q, h, oid):
+    s = logic.Snap(con)
+    o = s.orders.get(oid)
+    need(o, "Заявка не найдена")
+    need(o["eff_status"] != "cancelled", "Заявка отменена")
+    mode = body.get("mode", "all")
+    req = {int(k): float(v or 0) for k, v in (body.get("lines") or {}).items()}
+    warnings = []
+    total = 0.0
+    for l in o["lines"]:
+        if mode == "clear":
+            want = 0.0
+        elif mode == "lines":
+            if l["id"] not in req:
+                continue
+            want = max(0.0, min(req[l["id"]], l["remaining"]))
+        else:
+            want = l["remaining"]
+        avail = max(0.0, s.available_for(o["warehouse_id"], l["product_id"], exclude_line_id=l["id"]))
+        got = min(want, avail)
+        if got < want - logic.EPS:
+            p = s.products[l["product_id"]]
+            warnings.append(f"{p['name']}: не хватает свободного остатка {logic.qty(want - got)} {p['unit']} — позиция попадёт в дефицит")
+        con.execute("UPDATE order_lines SET reserved_qty=? WHERE id=?", (l["shipped"] + got, l["id"]))
+        total += got
+        # резерв других строк той же позиции учитывается сразу
+        l["reserved_eff"] = got
+    if total > logic.EPS and not o["spec_ok"]:
+        warnings.append("Нет подписанной спецификации на момент резерва")
+    if total > logic.EPS and o["status"] in ("new", "calc", "spec"):
+        _set_order_status(con, user, oid, o["status"], "reserve")
+    log_history(con, user, "order", oid, "reserve", logic.qty(o["total_reserved"]), logic.qty(total))
+    con.commit()
+    return {"ok": True, "warnings": warnings}
+
+
+@route("POST", r"/api/orders/(\d+)/reprice")
+def api_order_reprice(con, user, body, q, h, oid):
+    for l in rows(con, "SELECT ol.id, p.purchase_price, p.markup FROM order_lines ol JOIN products p ON p.id=ol.product_id WHERE ol.order_id=?", (oid,)):
+        sale = round(l["purchase_price"] * (1 + (l["markup"] or 0) / 100), 2)
+        if body.get("keep_sale"):
+            con.execute("UPDATE order_lines SET purchase_price=? WHERE id=?", (l["purchase_price"], l["id"]))
+        else:
+            con.execute("UPDATE order_lines SET purchase_price=?, sale_price=? WHERE id=?", (l["purchase_price"], sale, l["id"]))
+    log_history(con, user, "order", oid, "reprice", "", "Пересчёт по текущим ценам закупа")
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/orders/(\d+)")
+def api_order_delete(con, user, body, q, h, oid):
+    need(not row(con, "SELECT 1 FROM shipments WHERE order_id=?", (oid,)), "По заявке есть отгрузки — удалить нельзя, используйте «Отменена»")
+    con.execute("DELETE FROM order_lines WHERE order_id=?", (oid,))
+    con.execute("DELETE FROM orders WHERE id=?", (oid,))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- заказы поставщикам ----------
+def _po_out(s, p, full=False):
+    x = {k: v for k, v in p.items() if k != "lines" or full}
+    x["supplier"] = s.cps.get(p["supplier_id"], {}).get("name")
+    x["warehouse"] = s.warehouses.get(p["warehouse_id"], {}).get("name")
+    sp = s.specs.get(p["spec_id"])
+    x["spec"] = f"{sp['number']} ({logic.SPEC_STATUSES[sp['status']]})" if sp else None
+    x["status_label"] = logic.PO_STATUSES[p["eff_status"]]
+    if full:
+        for l in x["lines"]:
+            pr = s.products.get(l["product_id"], {})
+            l["product"], l["code"], l["unit"] = pr.get("name"), pr.get("code"), pr.get("unit")
+            l["current_purchase"] = pr.get("purchase_price")
+        x["receipts"] = [_receipt_out(s, s.receipts[i]) for i in p["receipt_ids"]]
+        x["ledger"] = [_sup_item_out(s, i) for i in s.supplier_items if i.get("po_id") == p["id"]]
+    return x
+
+
+@route("GET", "/api/pos")
+def api_pos(con, user, body, q, h):
+    s = logic.Snap(con)
+    return [_po_out(s, p) for p in sorted(s.pos.values(), key=lambda p: (p["date"], p["id"]), reverse=True)]
+
+
+@route("GET", r"/api/pos/(\d+)")
+def api_po(con, user, body, q, h, pid):
+    s = logic.Snap(con)
+    p = s.pos.get(pid)
+    need(p, "Заказ не найден")
+    x = _po_out(s, p, full=True)
+    x["history"] = _history(con, "po", pid)
+    return x
+
+
+def _po_header(body):
+    need(body.get("supplier_id"), "Укажите поставщика")
+    need(body.get("warehouse_id"), "Укажите склад")
+    need(body.get("date"), "Укажите дату")
+    return dict(date=body["date"], supplier_id=int(body["supplier_id"]), warehouse_id=int(body["warehouse_id"]),
+                expected_date=body.get("expected_date") or None, prepay_date=body.get("prepay_date") or None,
+                prepay_amount=float(body.get("prepay_amount") or 0),
+                spec_id=int(body["spec_id"]) if body.get("spec_id") else None, comment=body.get("comment") or "")
+
+
+def _save_po_lines(con, pid, lines):
+    con.execute("DELETE FROM po_lines WHERE po_id=?", (pid,))
+    for i, l in enumerate(lines):
+        prod_id = int(l.get("product_id") or 0)
+        need(prod_id, f"Строка {i + 1}: выберите позицию")
+        qty = float(l.get("qty") or 0)
+        need(qty > 0, f"Строка {i + 1}: количество должно быть больше нуля")
+        price = l.get("price")
+        if price in (None, ""):
+            price = row(con, "SELECT purchase_price FROM products WHERE id=?", (prod_id,))["purchase_price"]
+        con.execute("INSERT INTO po_lines(po_id, product_id, qty, price, pos) VALUES(?,?,?,?,?)", (pid, prod_id, qty, float(price), i))
+
+
+@route("POST", "/api/pos")
+def api_po_create(con, user, body, q, h):
+    v = _po_header(body)
+    st = db.get_settings(con)
+    number = (body.get("number") or "").strip() or next_number(con, "purchase_orders", st["po_prefix"])
+    need(not row(con, "SELECT 1 FROM purchase_orders WHERE number=?", (number,)), "Заказ с таким номером уже есть")
+    v.update(number=number, status="draft", status_changed_at=now(), created_at=now(), manager_id=user["id"])
+    cur = con.execute("INSERT INTO purchase_orders(number, date, supplier_id, warehouse_id, expected_date, prepay_date, prepay_amount, spec_id, comment, status, status_changed_at, created_at, manager_id)"
+                      " VALUES(:number,:date,:supplier_id,:warehouse_id,:expected_date,:prepay_date,:prepay_amount,:spec_id,:comment,:status,:status_changed_at,:created_at,:manager_id)", v)
+    pid = cur.lastrowid
+    log_history(con, user, "po", pid, "status", "", "Черновик")
+    _save_po_lines(con, pid, body.get("lines") or [])
+    con.commit()
+    return {"id": pid}
+
+
+@route("PUT", r"/api/pos/(\d+)")
+def api_po_update(con, user, body, q, h, pid):
+    old = row(con, "SELECT * FROM purchase_orders WHERE id=?", (pid,))
+    need(old, "Заказ не найден")
+    v = _po_header(body)
+    number = (body.get("number") or old["number"]).strip()
+    need(not row(con, "SELECT 1 FROM purchase_orders WHERE number=? AND id<>?", (number, pid)), "Заказ с таким номером уже есть")
+    log_history(con, user, "po", pid, "expected_date", old["expected_date"], v["expected_date"])
+    con.execute("UPDATE purchase_orders SET number=:number, date=:date, supplier_id=:supplier_id, warehouse_id=:warehouse_id,"
+                " expected_date=:expected_date, prepay_date=:prepay_date, prepay_amount=:prepay_amount, spec_id=:spec_id, comment=:comment WHERE id=:id",
+                dict(v, number=number, id=pid))
+    if "lines" in body:
+        _save_po_lines(con, pid, body["lines"])
+    if v["spec_id"] and old["status"] == "draft":
+        con.execute("UPDATE purchase_orders SET status='spec', status_changed_at=? WHERE id=?", (now(), pid))
+        log_history(con, user, "po", pid, "status", "Черновик", "На спецификации")
+    con.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/pos/(\d+)/status")
+def api_po_status(con, user, body, q, h, pid):
+    p = row(con, "SELECT * FROM purchase_orders WHERE id=?", (pid,))
+    need(p, "Заказ не найден")
+    st = body.get("status")
+    need(st in logic.PO_MANUAL, "Этот статус выставляется автоматически по приходам")
+    if st != p["status"]:
+        con.execute("UPDATE purchase_orders SET status=?, status_changed_at=? WHERE id=?", (st, now(), pid))
+        log_history(con, user, "po", pid, "status", logic.PO_STATUSES[p["status"]], logic.PO_STATUSES[st])
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/pos/(\d+)")
+def api_po_delete(con, user, body, q, h, pid):
+    need(not row(con, "SELECT 1 FROM receipts WHERE po_id=?", (pid,)), "По заказу есть приходы — удалить нельзя, используйте «Отменён»")
+    con.execute("DELETE FROM po_lines WHERE po_id=?", (pid,))
+    con.execute("DELETE FROM purchase_orders WHERE id=?", (pid,))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- отгрузки / приходы ----------
+def _shipment_out(s, sh):
+    x = {k: v for k, v in sh.items()}
+    x["counterparty"] = s.cps.get(sh["counterparty_id"], {}).get("name")
+    x["warehouse"] = s.warehouses.get(sh["warehouse_id"], {}).get("name")
+    o = s.orders.get(sh["order_id"])
+    x["order_number"] = o["number"] if o else None
+    x["lines"] = [dict(l, product=s.products.get(l["product_id"], {}).get("name"),
+                       unit=s.products.get(l["product_id"], {}).get("unit")) for l in sh["lines"]]
+    return x
+
+
+def _receipt_out(s, r):
+    x = {k: v for k, v in r.items()}
+    x["counterparty"] = s.cps.get(r["counterparty_id"], {}).get("name")
+    x["warehouse"] = s.warehouses.get(r["warehouse_id"], {}).get("name")
+    p = s.pos.get(r["po_id"])
+    x["po_number"] = p["number"] if p else None
+    x["lines"] = [dict(l, product=s.products.get(l["product_id"], {}).get("name"),
+                       unit=s.products.get(l["product_id"], {}).get("unit"),
+                       current_purchase=s.products.get(l["product_id"], {}).get("purchase_price")) for l in r["lines"]]
+    return x
+
+
+@route("GET", "/api/shipments")
+def api_shipments(con, user, body, q, h):
+    s = logic.Snap(con)
+    return [_shipment_out(s, x) for x in sorted(s.shipments.values(), key=lambda x: (x["doc_date"], x["id"]), reverse=True)]
+
+
+@route("GET", r"/api/shipments/(\d+)")
+def api_shipment(con, user, body, q, h, sid):
+    s = logic.Snap(con)
+    need(sid in s.shipments, "Отгрузка не найдена")
+    x = _shipment_out(s, s.shipments[sid])
+    x["candidates"] = [dict(id=o["id"], number=o["number"], date=o["date"], remaining=o["total_remaining"])
+                       for o in s.orders.values() if o["customer_id"] == x["counterparty_id"] and o["eff_status"] != "cancelled"]
+    return x
+
+
+@route("POST", r"/api/shipments/(\d+)/link")
+def api_shipment_link(con, user, body, q, h, sid):
+    oid = int(body["order_id"]) if body.get("order_id") else None
+    con.execute("UPDATE shipments SET order_id=? WHERE id=?", (oid, sid))
+    log_history(con, user, "shipment", sid, "order_id", "", oid)
+    con.commit()
+    return {"ok": True}
+
+
+@route("GET", "/api/receipts")
+def api_receipts(con, user, body, q, h):
+    s = logic.Snap(con)
+    return [_receipt_out(s, x) for x in sorted(s.receipts.values(), key=lambda x: (x["doc_date"], x["id"]), reverse=True)]
+
+
+@route("GET", r"/api/receipts/(\d+)")
+def api_receipt(con, user, body, q, h, rid):
+    s = logic.Snap(con)
+    need(rid in s.receipts, "Приход не найден")
+    x = _receipt_out(s, s.receipts[rid])
+    x["candidates"] = [dict(id=p["id"], number=p["number"], date=p["date"], remaining=p["total_remaining"])
+                       for p in s.pos.values() if p["supplier_id"] == x["counterparty_id"] and p["eff_status"] != "cancelled"]
+    return x
+
+
+@route("POST", r"/api/receipts/(\d+)/link")
+def api_receipt_link(con, user, body, q, h, rid):
+    pid = int(body["po_id"]) if body.get("po_id") else None
+    con.execute("UPDATE receipts SET po_id=? WHERE id=?", (pid, rid))
+    log_history(con, user, "receipt", rid, "po_id", "", pid)
+    con.commit()
+    return {"ok": True}
+
+
+@route("POST", r"/api/receipts/(\d+)/update-prices")
+def api_receipt_prices(con, user, body, q, h, rid):
+    require_role(user, "supply", "director")
+    n = 0
+    for l in rows(con, "SELECT * FROM receipt_lines WHERE receipt_id=?", (rid,)):
+        if body.get("line_ids") and l["id"] not in body["line_ids"]:
+            continue
+        p = row(con, "SELECT * FROM products WHERE id=?", (l["product_id"],))
+        if l["price"] and abs(p["purchase_price"] - l["price"]) > 0.001:
+            log_history(con, user, "product", p["id"], "purchase_price", p["purchase_price"], l["price"])
+            con.execute("UPDATE products SET purchase_price=? WHERE id=?", (l["price"], p["id"]))
+            n += 1
+    con.commit()
+    return {"updated": n}
+
+
+# ---------- оплаты, долги ----------
+def _sup_item_out(s, i):
+    return dict(kind=i["kind"], doc=i["doc"], counterparty_id=i["cp"], counterparty=s.cps.get(i["cp"], {}).get("name"),
+                amount=i["amount"], paid=i["paid"], debt=i["debt"], due=i["due"], overdue=i["overdue"],
+                overdue_days=i["overdue_days"], counted=i["counted"], po_id=i.get("po_id"), receipt_id=i.get("receipt_id"),
+                po_number=s.pos[i["po_id"]]["number"] if i.get("po_id") in s.pos else None)
+
+
+@route("GET", "/api/payments")
+def api_payments(con, user, body, q, h):
+    s = logic.Snap(con)
+    out = []
+    for p in reversed(s.payments):
+        x = dict(p)
+        x["counterparty"] = s.cps.get(p["counterparty_id"], {}).get("name")
+        t = ""
+        if p["target_type"] == "shipment" and p["target_id"] in s.shipments:
+            t = "Отгрузка " + s.shipments[p["target_id"]]["doc_no"]
+        elif p["target_type"] == "receipt" and p["target_id"] in s.receipts:
+            t = "Приход " + s.receipts[p["target_id"]]["doc_no"]
+        elif p["target_type"] == "order" and p["target_id"] in s.orders:
+            t = "Заявка " + s.orders[p["target_id"]]["number"]
+        elif p["target_type"] == "po" and p["target_id"] in s.pos:
+            t = "Заказ " + s.pos[p["target_id"]]["number"]
+        x["target_label"] = t or "FIFO по сроку оплаты"
+        out.append(x)
+    return out
+
+
+@route("GET", "/api/payment-targets")
+def api_payment_targets(con, user, body, q, h):
+    s = logic.Snap(con)
+    cid = int(q.get("counterparty_id", ["0"])[0])
+    direction = q.get("direction", ["in"])[0]
+    out = []
+    if direction == "in":
+        for sh in s.shipments.values():
+            if sh["counterparty_id"] == cid:
+                out.append(dict(type="shipment", id=sh["id"], label=f"Отгрузка {sh['doc_no']} от {logic.fmt(sh['doc_date'])}, долг {logic.money(sh['debt'])}"))
+        for o in s.orders.values():
+            if o["customer_id"] == cid:
+                out.append(dict(type="order", id=o["id"], label=f"Заявка {o['number']}, долг {logic.money(o['debt'])}"))
+    else:
+        for i in s.supplier_items:
+            if i["cp"] == cid and i["kind"] == "receipt":
+                out.append(dict(type="receipt", id=i["receipt_id"], label=f"{i['doc']}, долг {logic.money(i['debt'])}"))
+        for p in s.pos.values():
+            if p["supplier_id"] == cid:
+                out.append(dict(type="po", id=p["id"], label=f"Заказ {p['number']} (в т.ч. предоплата)"))
+    return out
+
+
+@route("POST", "/api/payments")
+def api_payment_create(con, user, body, q, h):
+    need(body.get("date"), "Укажите дату")
+    need(body.get("counterparty_id"), "Укажите контрагента")
+    amt = float(body.get("amount") or 0)
+    need(amt > 0, "Сумма должна быть больше нуля")
+    need(body.get("direction") in ("in", "out"), "Укажите направление")
+    tt = body.get("target_type") or None
+    tid = int(body["target_id"]) if body.get("target_id") else None
+    cur = con.execute("INSERT INTO payments(date, counterparty_id, amount, direction, basis, doc_no, source, target_type, target_id, created_at)"
+                      " VALUES(?,?,?,?,?,?,'manual',?,?,?)",
+                      (body["date"], int(body["counterparty_id"]), amt, body["direction"], body.get("basis") or "",
+                       body.get("doc_no") or "", tt if tid else None, tid, now()))
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("PUT", r"/api/payments/(\d+)")
+def api_payment_update(con, user, body, q, h, pid):
+    p = row(con, "SELECT * FROM payments WHERE id=?", (pid,))
+    need(p, "Оплата не найдена")
+    tt = body.get("target_type") or None
+    tid = int(body["target_id"]) if body.get("target_id") else None
+    con.execute("UPDATE payments SET target_type=?, target_id=? WHERE id=?", (tt if tid else None, tid, pid))
+    log_history(con, user, "payment", pid, "target", f"{p['target_type']}:{p['target_id']}", f"{tt}:{tid}")
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", r"/api/payments/(\d+)")
+def api_payment_delete(con, user, body, q, h, pid):
+    p = row(con, "SELECT * FROM payments WHERE id=?", (pid,))
+    need(p, "Оплата не найдена")
+    need(p["source"] == "manual", "Оплаты из 1С удаляются только в 1С")
+    con.execute("DELETE FROM payments WHERE id=?", (pid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("GET", "/api/receivables")
+def api_receivables(con, user, body, q, h):
+    s = logic.Snap(con)
+    items = [_shipment_out(s, x) for x in s.shipments.values() if x["debt"] > logic.EPS]
+    items.sort(key=lambda x: x["due_date"])
+    by = {}
+    for x in items:
+        b = by.setdefault(x["counterparty_id"], dict(counterparty=x["counterparty"], debt=0, overdue=0, items=0))
+        b["debt"] += x["debt"]
+        b["items"] += 1
+        if x["overdue"]:
+            b["overdue"] += x["debt"]
+    for cid, adv in s.customer_advance.items():
+        if adv > logic.EPS:
+            by.setdefault(cid, dict(counterparty=s.cps[cid]["name"], debt=0, overdue=0, items=0))["advance"] = adv
+    return dict(items=items, by_counterparty=sorted(by.values(), key=lambda b: -b["debt"]))
+
+
+@route("GET", "/api/payables")
+def api_payables(con, user, body, q, h):
+    s = logic.Snap(con)
+    items = [_sup_item_out(s, i) for i in s.supplier_items if i["debt"] > logic.EPS]
+    items.sort(key=lambda x: x["due"])
+    by = {}
+    for x in items:
+        b = by.setdefault(x["counterparty_id"], dict(counterparty=x["counterparty"], debt=0, overdue=0, future_prepay=0))
+        if x["counted"]:
+            b["debt"] += x["debt"]
+            if x["overdue"]:
+                b["overdue"] += x["debt"]
+        else:
+            b["future_prepay"] += x["debt"]
+    return dict(items=items, by_counterparty=sorted(by.values(), key=lambda b: -b["debt"]))
+
+
+# ---------- остатки, внимание, сводка ----------
+@route("GET", "/api/stock")
+def api_stock(con, user, body, q, h):
+    s = logic.Snap(con)
+    return dict(rows=s.stock_rows, warehouses=list(s.warehouses.values()))
+
+
+@route("GET", "/api/attention")
+def api_attention(con, user, body, q, h):
+    s = logic.Snap(con)
+    role = q.get("role", [user["role"]])[0]
+    if user["role"] != "director":
+        role = user["role"]
+    return s.attention(role if role != "all" else None)
+
+
+@route("GET", "/api/dashboard")
+def api_dashboard(con, user, body, q, h):
+    s = logic.Snap(con)
+    t = s.today
+    f = q.get("from", [t.replace(day=1).isoformat()])[0]
+    to = q.get("to", [t.isoformat()])[0]
+    res = s.dashboard(f, to)
+    res["attention_counts"] = {}
+    for i in s.attention(None):
+        c = res["attention_counts"].setdefault(i["level"], 0)
+        res["attention_counts"][i["level"]] = c + 1
+    return res
+
+
+@route("GET", "/api/profit")
+def api_profit(con, user, body, q, h):
+    s = logic.Snap(con)
+    f, to = q.get("from", ["0000"])[0], q.get("to", ["9999"])[0]
+    out = []
+    for x in s.shipment_profit_lines():
+        if f <= x["date"] <= to:
+            x = dict(x)
+            x["product"] = s.products.get(x["product_id"], {}).get("name")
+            x["counterparty"] = s.cps.get(x["counterparty_id"], {}).get("name")
+            o = s.orders.get(x["order_id"])
+            x["order_number"] = o["number"] if o else None
+            out.append(x)
+    out.sort(key=lambda x: x["date"], reverse=True)
+    return out
+
+
+# ---------- импорт ----------
+@route("GET", "/api/import/info")
+def api_import_info(con, user, body, q, h):
+    return dict(
+        kinds=importer.KIND_LABELS,
+        fields={k: {f: dict(label=v[0], required=v[1], synonyms=v[2]) for f, v in fs.items()} for k, fs in importer.FIELDS.items()},
+        templates={k: importer.get_template(con, k) for k in importer.FIELDS},
+        log=[dict(r, user=(row(con, "SELECT name FROM users WHERE id=?", (r["user_id"],)) or {}).get("name"))
+             for r in rows(con, "SELECT * FROM imports ORDER BY id DESC LIMIT 30")],
+        aliases=rows(con, "SELECT * FROM aliases ORDER BY kind, ext"),
+    )
+
+
+@route("POST", "/api/import/preview")
+def api_import_preview(con, user, body, q, h):
+    data = base64.b64decode(body["data"].split(",")[-1]) if body.get("data") else b""
+    try:
+        return importer.preview(con, body.get("kind"), body.get("filename") or "file", data, token=body.get("token"))
+    except (ValueError, KeyError, zipfile.BadZipFile) as e:
+        raise ApiError(f"Не удалось прочитать файл: {e}")
+
+
+@route("POST", "/api/import/apply")
+def api_import_apply(con, user, body, q, h):
+    try:
+        return importer.apply(con, body.get("token"), user["id"])
+    except ValueError as e:
+        raise ApiError(str(e))
+
+
+@route("POST", "/api/import/template")
+def api_import_template(con, user, body, q, h):
+    need(body.get("kind") in importer.FIELDS, "Неизвестный тип импорта")
+    importer.save_template(con, body["kind"], body.get("template") or {})
+    con.commit()
+    return {"ok": True}
+
+
+@route("POST", "/api/aliases")
+def api_alias(con, user, body, q, h):
+    kind, ext = body.get("kind"), (body.get("ext") or "").strip()
+    need(kind in ("product", "warehouse", "counterparty") and ext, "Неверные параметры привязки")
+    tid = body.get("target_id")
+    if body.get("create"):
+        c = body["create"]
+        if kind == "counterparty":
+            cur = con.execute("INSERT INTO counterparties(name, type, deferral_days) VALUES(?,?,?)",
+                              (ext, c.get("type") or "customer", int(c.get("deferral_days") or 0)))
+            con.commit()
+            return {"id": cur.lastrowid}
+        if kind == "warehouse":
+            cur = con.execute("INSERT INTO warehouses(name) VALUES(?)", (ext,))
+            con.commit()
+            return {"id": cur.lastrowid}
+        if kind == "product":
+            need(user["role"] != "sales" or not c.get("purchase_price"), "Цену закупа задают снабжение и руководитель")
+            cur = con.execute("INSERT INTO products(code, name, unit, purchase_price, markup) VALUES(?,?,?,?,?)",
+                              (ext, c.get("name") or ext, c.get("unit") or "шт", float(c.get("purchase_price") or 0), float(c.get("markup") or 0)))
+            con.commit()
+            return {"id": cur.lastrowid}
+    need(tid, "Выберите, к чему привязать")
+    con.execute("INSERT INTO aliases(kind, ext, target_id) VALUES(?,?,?) ON CONFLICT(kind, ext) DO UPDATE SET target_id=excluded.target_id",
+                (kind, ext, int(tid)))
+    con.commit()
+    return {"ok": True}
+
+
+@route("DELETE", "/api/aliases")
+def api_alias_delete(con, user, body, q, h):
+    con.execute("DELETE FROM aliases WHERE kind=? AND ext=?", (q.get("kind", [""])[0], q.get("ext", [""])[0]))
+    con.commit()
+    return {"ok": True}
+
+
+# ---------- настройки, пользователи, история ----------
+@route("PUT", "/api/settings")
+def api_settings(con, user, body, q, h):
+    require_role(user, "director")
+    for k in db.DEFAULT_SETTINGS:
+        if k in body:
+            v = body[k]
+            if k.startswith("threshold_"):
+                v = int(v)
+                need(0 <= v <= 365, "Порог должен быть от 0 до 365 дней")
+            db.set_setting(con, k, v)
+    con.commit()
+    return {"ok": True}
+
+
+@route("GET", "/api/users")
+def api_users(con, user, body, q, h):
+    return rows(con, "SELECT id, login, name, role FROM users ORDER BY id")
+
+
+@route("POST", "/api/users")
+def api_user_create(con, user, body, q, h):
+    require_role(user, "director")
+    login = (body.get("login") or "").strip()
+    need(re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", login or ""), "Логин: 3–32 латинских буквы, цифры, точка, дефис или подчёркивание")
+    need(not row(con, "SELECT 1 FROM users WHERE login=?", (login,)), "Пользователь с таким логином уже есть")
+    need(body.get("role") in ("sales", "supply", "director"), "Укажите роль")
+    pw = body.get("password") or ""
+    need(len(pw) >= 6, "Пароль должен быть не короче 6 символов")
+    salt = secrets.token_hex(8)
+    cur = con.execute("INSERT INTO users(login, name, role, pw_hash, salt) VALUES(?,?,?,?,?)",
+                      (login, (body.get("name") or login).strip(), body["role"], db.hash_pw(pw, salt), salt))
+    con.commit()
+    return {"id": cur.lastrowid}
+
+
+@route("DELETE", r"/api/users/(\d+)")
+def api_user_delete(con, user, body, q, h, uid):
+    require_role(user, "director")
+    need(uid != user["id"], "Нельзя удалить самого себя")
+    con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    con.execute("DELETE FROM users WHERE id=?", (uid,))
+    con.commit()
+    return {"ok": True}
+
+
+@route("PUT", r"/api/users/(\d+)")
+def api_user_update(con, user, body, q, h, uid):
+    require_role(user, "director")
+    if body.get("name"):
+        con.execute("UPDATE users SET name=? WHERE id=?", (body["name"].strip(), uid))
+    if body.get("role"):
+        need(body["role"] in ("sales", "supply", "director"), "Неверная роль")
+        if uid == user["id"] and body["role"] != "director":
+            raise ApiError("Нельзя снять с себя роль руководителя")
+        con.execute("UPDATE users SET role=? WHERE id=?", (body["role"], uid))
+    if body.get("password"):
+        need(len(body["password"]) >= 6, "Пароль должен быть не короче 6 символов")
+        salt = secrets.token_hex(8)
+        con.execute("UPDATE users SET pw_hash=?, salt=? WHERE id=?", (db.hash_pw(body["password"], salt), salt, uid))
+        con.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    con.commit()
+    return {"ok": True}
+
+
+def _history(con, entity, eid):
+    return rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id"
+                     " WHERE entity=? AND entity_id=? ORDER BY h.id DESC", (entity, eid))
+
+
+@route("GET", "/api/history")
+def api_history(con, user, body, q, h):
+    ent = q.get("entity", [None])[0]
+    if ent:
+        return _history(con, ent, int(q.get("id", ["0"])[0]))
+    return rows(con, "SELECT h.*, u.name AS user FROM history h LEFT JOIN users u ON u.id=h.user_id ORDER BY h.id DESC LIMIT 300")
+
+
+# ===================== HTTP =====================
+MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+        ".json": "application/json", ".webmanifest": "application/manifest+json", ".ico": "image/x-icon"}
+
+
+class Ctx:
+    """Контекст запроса, общий для встроенного сервера и WSGI."""
+    def __init__(self, token, secure):
+        self.token, self.secure, self.set_cookie = token, secure, None
+
+
+def _json(code, payload, extra=None):
+    data = json.dumps(payload, ensure_ascii=False, default=str).encode()
+    return code, "application/json; charset=utf-8", data, extra or {}
+
+
+def _static(path):
+    if path in ("/", ""):
+        path = "/index.html"
+    full = os.path.normpath(os.path.join(STATIC, path.lstrip("/")))
+    if not full.startswith(STATIC) or not os.path.isfile(full):
+        full = os.path.join(STATIC, "index.html")
+    with open(full, "rb") as f:
+        return 200, MIME.get(os.path.splitext(full)[1], "application/octet-stream"), f.read(), {}
+
+
+def dispatch(method, raw_path, cookie_header, body_bytes, secure=False):
+    """Обрабатывает запрос; возвращает (код, content-type, тело, доп. заголовки)."""
+    url = urlparse(raw_path)
+    if not url.path.startswith("/api/"):
+        if method != "GET":
+            return _json(405, {"error": "Method not allowed"})
+        return _static(url.path)
+    q = parse_qs(url.query)
+    body = {}
+    if body_bytes:
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except ValueError:
+            return _json(400, {"error": "Некорректный JSON"})
+    cookie = SimpleCookie(cookie_header or "")
+    ctx = Ctx(cookie["sid"].value if "sid" in cookie else None, secure)
+    for m, rx, fn, auth in ROUTES:
+        if m != method:
+            continue
+        mt = rx.match(url.path)
+        if not mt:
+            continue
+        with LOCK:
+            try:
+                user = None
+                if auth:
+                    user = row(CON, "SELECT u.id, u.login, u.name, u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?",
+                               (ctx.token or "",))
+                    if not user:
+                        return _json(401, {"error": "Требуется вход"})
+                args = [int(g) for g in mt.groups()]
+                res = fn(CON, user, body, q, ctx, *args)
+                cookie_out = ctx.set_cookie
+                if cookie_out and secure:
+                    cookie_out += "; Secure"
+                return _json(200, res, {"Set-Cookie": cookie_out} if cookie_out else None)
+            except ApiError as e:
+                CON.rollback()
+                return _json(e.code, {"error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                CON.rollback()
+                traceback.print_exc()
+                return _json(500, {"error": f"Внутренняя ошибка: {e}"})
+    return _json(404, {"error": "Не найдено"})
+
+
+SECURITY_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "SalesControl/1.0"
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("APP_QUIET"):
+            return
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _handle(self, method):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        secure = self.headers.get("X-Forwarded-Proto") == "https"
+        code, ctype, data, extra = dispatch(method, self.path, self.headers.get("Cookie"), body, secure)
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in {**SECURITY_HEADERS, **extra}.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+
+def open_db(path=None, password_file=None):
+    """Открывает базу и выполняет начальную настройку (используется и WSGI)."""
+    global CON
+    CON = db.connect(path)
+    db.init(CON, password_file=password_file)
+    return CON
+
+
+def main():
+    global CON
+    ap = argparse.ArgumentParser(description="Контроль продаж, снабжения и складов")
+    ap.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
+    ap.add_argument("--db", default=None, help="путь к файлу базы SQLite")
+    ap.add_argument("--demo", action="store_true", help="заполнить пустую базу демонстрационными данными")
+    a = ap.parse_args()
+    open_db(a.db)
+    if a.demo:
+        import demo
+        if demo.seed(CON):
+            print("Демонстрационные данные загружены.")
+        else:
+            print("База не пустая — демо-данные не загружались.")
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    print(f"Сервер запущен: http://localhost:{a.port}  (в локальной сети — по IP этого компьютера)")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
