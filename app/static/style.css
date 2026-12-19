@@ -130,3 +130,14 @@ td.b { font-weight: 600; }
 .tbl-wrap { overflow-x: auto; }
 .proj-grid tr.cur td { background: #eef4ff; }
 .proj-grid tfoot td { font-weight: 600; border-top: 2px solid var(--line, #d0d7e2); }
+
+.imp-bar { position: fixed; top: 0; left: 0; right: 0; z-index: 30; background: #b45309; color: #fff; padding: 6px 16px; font-size: 13px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; min-height: 38px; box-sizing: border-box; }
+.imp-bar .btn { background: #fff; color: #7c2d12; border-color: #fff; }
+body.imp .topbar { top: 38px; }
+.access h3 { margin: 10px 0 4px; font-size: 14px; }
+.access label.check { font-size: 13px; margin: 3px 0; }
+.inv-in { width: 110px; text-align: right; }
+.pos { color: #15803d; }
+td.nowrap { white-space: nowrap; }
+body.imp .nav { top: 90px; }
+body.imp .main { margin-top: 90px; }

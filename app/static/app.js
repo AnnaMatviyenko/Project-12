@@ -19,7 +19,8 @@ const CPTYPE = { customer: 'Заказчик', supplier: 'Поставщик', b
 const cpName = (id) => S.meta.counterparties.find((c) => c.id === id)?.name || '—';
 const isCustomer = (c) => c.type === 'customer' || c.type === 'both';
 const isSupplier = (c) => c.type === 'supplier' || c.type === 'both';
-const canPrice = () => true;  // цены закупа и продажи вносят все менеджеры
+const can = (p) => S.user.role === 'director' || (S.user.perms || []).includes(p);  // права доступа, задаёт руководитель
+const canPrice = () => can('prices');
 const isDir = () => S.user.role === 'director';
 
 async function api(method, url, body) {
@@ -135,16 +136,16 @@ function mount(html, after) { $('#main').innerHTML = html; for (const id of Obje
 
 /* ============ навигация ============ */
 const NAV = [
-  ['Главное', [['#/', 'Требует внимания', null, 'att'], ['#/dashboard', 'Сводка руководителя']]],
+  ['Главное', [['#/', 'Требует внимания', null, 'att'], ['#/dashboard', 'Сводка руководителя', 'profit']]],
   ['Продажи', [['#/orders', 'Заявки'], ['#/specs', 'Спецификации'], ['#/shipments', 'Отгрузки'], ['#/receivables', 'Дебиторка']]],
-  ['Снабжение', [['#/stock', 'Остатки и дефицит'], ['#/pos', 'Заказы поставщикам'], ['#/receipts', 'Приходы'], ['#/transfers', 'Перемещения'], ['#/payables', 'Оплаты поставщикам']]],
-  ['Деньги', [['#/payments', 'Оплаты'], ['#/expenses', 'Расходы'], ['#/profit', 'Прибыль']]],
+  ['Снабжение', [['#/stock', 'Остатки и дефицит'], ['#/pos', 'Заказы поставщикам'], ['#/receipts', 'Приходы'], ['#/transfers', 'Перемещения'], ['#/inventory', 'Инвентаризация'], ['#/payables', 'Оплаты поставщикам']]],
+  ['Деньги', [['#/payments', 'Оплаты'], ['#/expenses', 'Расходы'], ['#/profit', 'Прибыль', 'profit']]],
   ['Справочники', [['#/products', 'Номенклатура и цены'], ['#/counterparties', 'Контрагенты'], ['#/warehouses', 'Склады']]],
-  ['Данные', [['#/import', 'Импорт из 1С'], ['#/migration', 'Перенос данных'], ['#/history', 'История изменений'], ['#/settings', 'Настройки']]],
+  ['Данные', [['#/import', 'Импорт из 1С', 'import'], ['#/migration', 'Перенос данных', 'import'], ['#/history', 'История изменений'], ['#/settings', 'Настройки']]],
 ];
 function renderNav() {
   const cur = location.hash || '#/';
-  $('#nav').innerHTML = NAV.map(([g, items]) => `<div class="grp">${esc(g)}</div>` + items.map(([h, t, _r, badge]) => {
+  $('#nav').innerHTML = NAV.map(([g, items]) => `<div class="grp">${esc(g)}</div>` + items.filter(([, , perm]) => !perm || can(perm)).map(([h, t, _r, badge]) => {
     const active = h === '#/' ? (cur === '#/' || cur === '') : cur.startsWith(h);
     return `<a href="${h}" class="${active ? 'active' : ''}">${esc(t)}${badge ? `<span class="cnt hidden" id="badge-${badge}"></span>` : ''}</a>`;
   }).join('')).join('');
@@ -160,13 +161,28 @@ async function updateBadge() {
 function renderImportBadge() {
   const li = S.meta.last_import; const last = [li.stock, li.sales, li.receipts].filter(Boolean).sort().pop();
   const el = $('#importBadge');
-  el.textContent = last ? `Импорт 1С: ${fmtD(last)}` : 'Импорт 1С не выполнялся';
+  el.textContent = last ? `Данные обновлены: ${fmtD(last)}` : 'Остатки не внесены';
   el.classList.toggle('stale', !!S.meta.import_stale);
-  el.title = S.meta.import_stale ? 'Импорт устарел — данные могут быть неактуальны' : '';
-  el.onclick = () => { location.hash = '#/import'; };
+  el.title = (S.meta.import_stale ? 'Остатки давно не обновлялись — данные могут быть неактуальны. ' : '') + 'Последняя инвентаризация, загрузка остатков или документов из 1С';
+  el.onclick = () => { location.hash = can('inventory') || !can('import') ? '#/inventory' : '#/import'; };
   el.style.cursor = 'pointer';
 }
-async function loadMeta() { S.meta = await GET('/api/meta'); S.user = S.meta.user; renderImportBadge(); renderProjects(); }
+async function loadMeta() { S.meta = await GET('/api/meta'); S.user = S.meta.user; renderImportBadge(); renderProjects(); renderImpersonation(); }
+function renderImpersonation() {
+  let b = $('#impBar');
+  $('#exportAll').classList.toggle('hidden', !can('export'));
+  if (!S.user.impersonator) { if (b) b.remove(); document.body.classList.remove('imp'); return; }
+  if (!b) { b = document.createElement('div'); b.id = 'impBar'; b.className = 'imp-bar'; document.body.prepend(b); }
+  document.body.classList.add('imp');
+  b.innerHTML = `Вы в аккаунте <b>${esc(S.user.name)}</b> (${ROLE[S.user.role]}) — вход руководителя ${esc(S.user.impersonator)}. Всё, что вы делаете, записывается в историю с этой пометкой.
+    <button class="btn small" onclick="loginBack()">Вернуться в свой аккаунт</button>`;
+}
+async function loginBack() { await run(() => POST('/api/login-back')); location.hash = '#/settings'; await start(); }
+async function loginAs(id) {
+  const u = S.meta.users.find((x) => x.id === id);
+  if (!confirm(`Войти в аккаунт «${u.name}»? Вы увидите приложение так, как видит его этот менеджер, и сможете работать от его имени.`)) return;
+  await run(() => POST(`/api/users/${id}/login-as`)); closeModal(); location.hash = '#/'; await start();
+}
 
 /* ============ проекты ============ */
 function renderProjects() {
@@ -882,7 +898,7 @@ R('/profit', async () => {
 /* ============ Справочники ============ */
 R('/products', async () => {
   const list = await GET('/api/products');
-  mount(`<div class="row"><h1>Номенклатура и цены</h1><span class="spacer"></span><button class="btn primary" onclick="prodForm()">+ Позиция</button></div>
+  mount(`<div class="row"><h1>Номенклатура и цены</h1><span class="spacer"></span>${can('catalog') ? '<button class="btn primary" onclick="prodForm()">+ Позиция</button>' : ''}</div>
     ${table('prods', [
     { k: 'code', t: 'Код' }, { k: 'name', t: 'Наименование' }, { k: 'unit', t: 'Ед.' }, { k: 'grp', t: 'Группа' },
     { k: 'purchase_price', t: 'Закуп', num: true, f: (p) => money(p.purchase_price) }, { k: 'markup', t: 'Наценка %', num: true },
@@ -895,7 +911,7 @@ R('/products', async () => {
 });
 function prodForm(id) {
   const p = id ? S.prods.find((x) => x.id === id) : { unit: 'шт', markup: 0, purchase_price: 0, min_stock: 0 };
-  const dis = '';
+  const dis = canPrice() ? '' : 'disabled';
   if (!id) p.markup = num(S.meta.settings.default_markup);
   const sp = Math.round(num(p.purchase_price) * (1 + num(p.markup) / 100) * 100) / 100;
   openModal(`<h2>${id ? 'Позиция' : 'Новая позиция'}</h2><form id="prodF" onsubmit="event.preventDefault();prodSave(${id || 'null'})"><div class="form-grid">
@@ -904,7 +920,7 @@ function prodForm(id) {
     <label>Ед. изм.<input name="unit" value="${esc(p.unit || '')}"></label><label>Группа<input name="grp" value="${esc(p.grp || '')}"></label>
     <label>Цена закупа, ₸<input name="purchase_price" inputmode="decimal" value="${esc(p.purchase_price)}" ${dis} oninput="prodCalc()"></label>
     <label>Наценка %<input name="markup" inputmode="decimal" value="${esc(Math.round(num(p.markup) * 100) / 100)}" ${dis} oninput="prodCalc()"></label>
-    <label>Цена продажи, ₸<input name="sale_price" inputmode="decimal" value="${esc(sp)}" oninput="prodCalc(true)"></label>
+    <label>Цена продажи, ₸<input name="sale_price" inputmode="decimal" value="${esc(sp)}" ${dis} oninput="prodCalc(true)"></label>
     <label>Мин. остаток<input name="min_stock" inputmode="decimal" value="${esc(p.min_stock)}"></label>
     <div id="prodCalc" class="wide muted"></div></div>
     <div class="modal-actions">${id ? `<button type="button" class="btn danger" onclick="prodDel(${id})">Удалить</button><span class="spacer"></span>` : ''}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
@@ -930,7 +946,7 @@ async function prodHist(id) {
 }
 R('/counterparties', async () => {
   const list = await GET('/api/counterparties'); S.cps = list;
-  mount(`<div class="row"><h1>Контрагенты</h1><span class="spacer"></span><button class="btn primary" onclick="cpForm()">+ Контрагент</button></div>
+  mount(`<div class="row"><h1>Контрагенты</h1><span class="spacer"></span>${can('catalog') ? '<button class="btn primary" onclick="cpForm()">+ Контрагент</button>' : ''}</div>
     ${table('cps', [{ k: 'name', t: 'Наименование (как в 1С)' }, { k: 'type', t: 'Тип', v: (c) => CPTYPE[c.type] + (c.is_contractor ? ', подрядчик' : ''), f: (c) => esc(CPTYPE[c.type]) + (c.is_contractor ? ' ' + pill('подрядчик') : '') }, { k: 'deferral_days', t: 'Отсрочка, дн.', num: true }, { k: 'contact', t: 'Контакт' },
     { k: 'id', t: '', f: (c) => `<button class="btn small" onclick="cpForm(${c.id})">Изменить</button>` }], list, { file: 'kontragenty' })}`);
 });
@@ -1033,7 +1049,7 @@ function impTemplate() {
 }
 async function tplSave() { await run(() => POST('/api/import/template', { kind: IMP.kind, template: formData($('#tplF')) }), 'Шаблон сохранён'); closeModal(); router(); }
 R('/import', () => importPage(['stock', 'sales', 'receipts', 'payments'], 'Импорт из 1С',
-  `<div class="card small">Ежедневно загружайте из 1С <b>остатки</b> и <b>оплаты</b>. Отгрузки и приходы менеджеры вносят в приложении в день события; импорт реализаций и поступлений — запасной способ (документ, уже внесённый вручную, импорт не перезаписывает). Выгрузите отчёты в Excel или CSV и загрузите здесь. Повторная загрузка того же файла безопасна: документ с тем же номером и датой обновляется, а не дублируется.
+  `<div class="card small"><b>Фактические остатки</b> на складах вносятся вручную по итогам пересчёта — раздел <a href="#/inventory">«Инвентаризация»</a>. Загрузка остатков из 1С здесь остаётся как запасной способ (она тоже заменяет остатки склада). Из 1С удобно загружать <b>оплаты</b>. Отгрузки и приходы менеджеры вносят в приложении в день события; импорт реализаций и поступлений — запасной способ (документ, уже внесённый вручную, импорт не перезаписывает). Выгрузите отчёты в Excel или CSV и загрузите здесь. Повторная загрузка того же файла безопасна: документ с тем же номером и датой обновляется, а не дублируется.
   Чтобы реализация автоматически привязалась к заявке, укажите номер заявки (например, <b>${esc(S.meta.settings.order_prefix)}0012</b>) в «Заказе покупателя» или комментарии документа 1С; для поступлений — номер заказа поставщику.</div>`));
 R('/migration', () => importPage(['products', 'orders'], 'Перенос данных из Excel и Google-таблицы',
   `<div class="card small">Однократная загрузка: текущие цены из Excel (номенклатура обновляется по коду) и открытые заявки из Google-таблицы (одна строка = одна позиция заявки; заявки с уже существующим номером пропускаются).
@@ -1042,8 +1058,8 @@ R('/migration', () => importPage(['products', 'orders'], 'Перенос дан�
 /* ============ История, настройки ============ */
 R('/history', async () => {
   const h = await GET('/api/history');
-  const ENT = { order: 'Заявка', po: 'Заказ поставщику', spec: 'Спецификация', product: 'Номенклатура', counterparty: 'Контрагент', shipment: 'Отгрузка', receipt: 'Приход', payment: 'Оплата', transfer: 'Перемещение', expense: 'Расход' };
-  const link = (x) => ({ order: `#/orders/${x.entity_id}`, po: `#/pos/${x.entity_id}`, spec: `#/specs/${x.entity_id}`, shipment: `#/shipments/${x.entity_id}`, receipt: `#/receipts/${x.entity_id}`, transfer: `#/transfers/${x.entity_id}`, expense: '#/expenses' }[x.entity]);
+  const ENT = { order: 'Заявка', po: 'Заказ поставщику', spec: 'Спецификация', product: 'Номенклатура', counterparty: 'Контрагент', shipment: 'Отгрузка', receipt: 'Приход', payment: 'Оплата', transfer: 'Перемещение', expense: 'Расход', inventory: 'Инвентаризация' };
+  const link = (x) => ({ order: `#/orders/${x.entity_id}`, po: `#/pos/${x.entity_id}`, spec: `#/specs/${x.entity_id}`, shipment: `#/shipments/${x.entity_id}`, receipt: `#/receipts/${x.entity_id}`, transfer: `#/transfers/${x.entity_id}`, expense: '#/expenses', inventory: `#/inventory/${x.entity_id}` }[x.entity]);
   mount(`<h1>История изменений</h1>${table('hist', [{ k: 'at', t: 'Когда', f: (x) => fmtD(x.at) }, { k: 'user', t: 'Кто' },
     { k: 'entity', t: 'Объект', f: (x) => link(x) ? `<a href="${link(x)}">${ENT[x.entity] || x.entity} #${x.entity_id}</a>` : `${ENT[x.entity] || x.entity} #${x.entity_id}` },
     { k: 'field', t: 'Поле', f: (x) => esc(FIELD_LABEL[x.field] || x.field) }, { k: 'old', t: 'Было' }, { k: 'new', t: 'Стало' }], h, { file: 'istoriya' })}`);
@@ -1065,28 +1081,135 @@ R('/settings', async () => {
     <form id="pwF" class="card" onsubmit="event.preventDefault();pwSave()"><h3 style="margin-top:0">Сменить мой пароль</h3><div class="form-grid">
       <label>Текущий пароль<input type="password" name="old" required autocomplete="current-password"></label><label>Новый пароль (от 6 символов)<input type="password" name="new" required autocomplete="new-password"></label></div>
       <div class="row" style="margin-top:14px"><button class="btn primary">Сменить пароль</button></div></form>
-    ${dir ? `<div class="card"><div class="row"><h3 style="margin-top:0">Пользователи</h3><span class="spacer"></span><button class="btn primary small" onclick="userNew()">+ Пользователь</button></div><table><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th></th></tr></thead><tbody>
-      ${S.meta.users.map((u) => `<tr><td>${esc(u.login)}</td><td>${esc(u.name)}</td><td>${ROLE[u.role]}</td><td><button class="btn small" onclick="userForm(${u.id})">Изменить</button></td></tr>`).join('')}</tbody></table></div>` : ''}`);
+    ${dir ? `<div class="card"><div class="row"><h3 style="margin-top:0">Менеджеры и права доступа</h3><span class="spacer"></span><button class="btn primary small" onclick="userNew()">+ Менеджер</button></div>
+      <div class="tbl-wrap"><table><thead><tr><th>Логин</th><th>Имя</th><th>Роль</th><th>Права</th><th>Проекты</th><th></th></tr></thead><tbody>
+      ${S.meta.users.map((u) => { const all = Object.keys(S.meta.perm_labels).length; const n = (u.perms || []).length;
+    return `<tr><td>${esc(u.login)}</td><td>${esc(u.name)}</td><td>${ROLE[u.role]}</td>
+        <td>${u.role === 'director' ? 'все' : n === all ? 'все' : n ? `<span title="${esc(u.perms.map((k) => S.meta.perm_labels[k]).join('\n'))}">${n} из ${all}</span>` : '<span class="neg">только просмотр и документы</span>'}</td>
+        <td>${u.projects ? esc(u.projects.map((id) => (S.meta.projects.find((p) => p.id === id) || {}).name || id).join(', ')) : 'все'}</td>
+        <td class="nowrap"><button class="btn small" onclick="userForm(${u.id})">Изменить</button>${u.role !== 'director' && u.id !== S.user.id ? ` <button class="btn small" onclick="loginAs(${u.id})" title="Открыть приложение от имени этого менеджера">Войти</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div>
+      <p class="muted small">«Войти» открывает аккаунт менеджера без его пароля — чтобы проверить, что он видит, или поправить его записи. Изменения пишутся в историю с пометкой «вход руководителя».</p></div>` : ''}`);
 });
 async function setSave() { await run(() => PUT('/api/settings', formData($('#setF'))), 'Настройки сохранены'); router(); }
 async function pwSave() { await run(() => POST('/api/password', formData($('#pwF'))), 'Пароль изменён'); $('#pwF').reset(); }
-const roleSelect = (sel) => `<label>Роль<select name="role">${Object.entries(ROLE).map(([k, v]) => `<option value="${k}" ${sel === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`;
+const roleSelect = (sel, lock) => `<label>Роль<select name="role" ${lock ? 'disabled' : ''}>${Object.entries(ROLE).map(([k, v]) => `<option value="${k}" ${sel === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`;
+function accessFields(u) {
+  const perms = u.perms || Object.keys(S.meta.perm_labels);
+  const projs = u.projects;  // null — все проекты
+  const allP = S.meta.projects;
+  return `<div class="wide access" id="uAccess"><h3>Права доступа</h3><p class="muted small">У руководителя все права всегда. Права менеджера действуют сразу после сохранения.</p>
+    ${Object.entries(S.meta.perm_labels).map(([k, t]) => `<label class="check"><input type="checkbox" name="perm_${k}" ${perms.includes(k) ? 'checked' : ''}> ${esc(t)}</label>`).join('')}
+    <h3>Проекты</h3>
+    <label class="check"><input type="checkbox" name="proj_all" ${projs === null || projs === undefined ? 'checked' : ''} onchange="$$('#uAccess .proj-one').forEach((e) => { e.disabled = this.checked; })"> Все проекты, включая новые</label>
+    ${allP.map((p) => `<label class="check"><input type="checkbox" class="proj-one" name="proj_${p.id}" ${!projs || projs.includes(p.id) ? 'checked' : ''} ${projs ? '' : 'disabled'}> ${esc(p.name)}</label>`).join('')}</div>`;
+}
+function accessBody(form, b) {
+  if (form.role && form.role.value === 'director') return b;
+  b.perms = Object.keys(S.meta.perm_labels).filter((k) => form['perm_' + k] && form['perm_' + k].checked);
+  b.projects = form.proj_all.checked ? null : S.meta.projects.filter((p) => form['proj_' + p.id].checked).map((p) => p.id);
+  for (const k of Object.keys(b)) if (k.startsWith('perm_') || k.startsWith('proj_')) delete b[k];
+  return b;
+}
 function userForm(id) {
   const u = S.meta.users.find((x) => x.id === id);
+  const self = id === S.user.id;
   openModal(`<h2>Пользователь ${esc(u.login)}</h2><form id="uF" onsubmit="event.preventDefault();userSave(${id})"><div class="form-grid">
-    <label>Имя<input name="name" value="${esc(u.name)}"></label>${roleSelect(u.role)}<label>Новый пароль (пусто — не менять)<input name="password" type="password" autocomplete="new-password"></label></div>
-    <div class="modal-actions">${id !== S.user.id ? `<button type="button" class="btn danger" onclick="userDel(${id})">Удалить</button><span class="spacer"></span>` : ''}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
+    <label>Логин<input name="login" value="${esc(u.login)}" autocomplete="off"></label>
+    <label>Имя<input name="name" value="${esc(u.name)}"></label>${roleSelect(u.role, self)}<label>Новый пароль (пусто — не менять)<input name="password" type="password" autocomplete="new-password"></label>
+    ${u.role === 'director' ? '<div class="wide muted small">Руководитель: все права и все проекты.</div>' : accessFields(u)}</div>
+    <div class="modal-actions">${self ? '' : `<button type="button" class="btn danger" onclick="userDel(${id})">Удалить</button>${u.role !== 'director' ? `<button type="button" class="btn" onclick="loginAs(${id})">Войти в аккаунт</button>` : ''}<span class="spacer"></span>`}<button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Сохранить</button></div></form>`);
 }
 function userNew() {
-  openModal(`<h2>Новый пользователь</h2><form id="uN" onsubmit="event.preventDefault();userCreate()"><div class="form-grid">
+  openModal(`<h2>Новый менеджер</h2><form id="uN" onsubmit="event.preventDefault();userCreate()"><div class="form-grid">
     <label>Логин (латиницей)<input name="login" required autocomplete="off"></label><label>Имя<input name="name" required></label>${roleSelect('sales')}
-    <label>Пароль (от 6 символов)<input name="password" type="password" required autocomplete="new-password"></label></div>
+    <label>Пароль (от 6 символов)<input name="password" type="password" required autocomplete="new-password"></label>
+    ${accessFields({ perms: null, projects: null })}</div>
     <p class="muted small">Сообщите сотруднику ссылку на сайт, логин и пароль лично. Он сможет сменить пароль в «Настройках».</p>
     <div class="modal-actions"><button type="button" class="btn" onclick="closeModal()">Отмена</button><button class="btn primary">Создать</button></div></form>`);
 }
-async function userCreate() { await run(() => POST('/api/users', formData($('#uN'))), 'Пользователь создан'); closeModal(); router(); }
-async function userDel(id) { if (!confirm('Удалить пользователя? Он больше не сможет войти.')) return; await run(() => DEL('/api/users/' + id), 'Удалено'); closeModal(); router(); }
-async function userSave(id) { await run(() => PUT('/api/users/' + id, formData($('#uF'))), 'Сохранено'); closeModal(); router(); }
+async function userCreate() { const f = $('#uN'); await run(() => POST('/api/users', accessBody(f, formData(f))), 'Пользователь создан'); closeModal(); router(); }
+async function userDel(id) {
+  const u = S.meta.users.find((x) => x.id === id);
+  if (!confirm(`Удалить «${u.name}»? Вход в аккаунт сразу закроется. Его документы и записи в истории сохранятся с пометкой «удалён».`)) return;
+  await run(() => DEL('/api/users/' + id), 'Удалено'); closeModal(); router();
+}
+async function userSave(id) { const f = $('#uF'); await run(() => PUT('/api/users/' + id, accessBody(f, formData(f))), 'Сохранено'); closeModal(); router(); }
+
+/* ============ Инвентаризация: фактические остатки вручную ============ */
+R('/inventory', async () => {
+  const list = await GET('/api/inventories');
+  mount(`<div class="row"><h1>Инвентаризация</h1><span class="spacer"></span>${can('inventory') ? '<a class="btn primary" href="#/inventory/new">+ Внести фактические остатки</a>' : ''}</div>
+    <div class="card small">Фактическое наличие на складах (в том числе товар, ещё не оформленный на нас в 1С) вносится по итогам пересчёта склада. Внесённые количества становятся остатком склада на этот момент; отгрузки, приходы и перемещения, внесённые позже, учитываются сверху. Позиции, которые вы не пересчитывали, остаются как по учёту.
+    ${can('inventory') ? '' : '<br><span class="muted">Вносить остатки может менеджер с правом «Инвентаризация» — его выдаёт руководитель.</span>'}</div>
+    ${table('invs', [{ k: 'number', t: '№', f: (i) => `<a href="#/inventory/${i.id}">${esc(i.number)}</a>` }, { k: 'at', t: 'Когда', f: (i) => fmtD(i.at) },
+    { k: 'warehouse', t: 'Склад' }, { k: 'user', t: 'Кто' }, { k: 'lines_count', t: 'Пересчитано позиций', num: true }, { k: 'changed', t: 'С расхождением', num: true },
+    { k: 'comment', t: 'Комментарий' }], list, { href: (i) => `#/inventory/${i.id}`, file: 'inventarizacii' })}`);
+});
+let INV = null;
+R('/inventory/new', async () => {
+  if (!can('inventory')) { mount('<div class="warn">Нет права вносить остатки по инвентаризации. Обратитесь к руководителю.</div>'); return; }
+  const whs = S.meta.warehouses;
+  const wid = INV && INV.wid && whs.some((w) => w.id === INV.wid) ? INV.wid : (whs[0] || {}).id;
+  if (!wid) { mount('<div class="warn">Сначала заведите склад в «Справочниках».</div>'); return; }
+  const f = await GET('/api/inventory/' + wid);
+  INV = { wid, lines: f.lines };
+  mount(`<h1>Фактические остатки по инвентаризации</h1>
+    <form id="invF" class="card editor" onsubmit="event.preventDefault();invSave()"><div class="form-grid">
+      <label>Склад<select name="warehouse_id" onchange="INV.wid=+this.value;router()">${options(whs, wid)}</select></label>
+      <label>Дата и время<input value="сейчас (${fmtD(today())})" disabled></label>
+      <label class="wide">Комментарий<input name="comment" placeholder="Например: полный пересчёт, ответственный Иванов"></label>
+      <label class="wide check"><input type="checkbox" name="zero_rest" onchange="invSum()"> Полный пересчёт: позиции без факта считать отсутствующими (остаток 0)</label></div>
+      <div class="muted small" style="margin:8px 0">Последнее обновление остатков склада: ${f.snap_at ? fmtD(f.snap_at) : 'не было'}. Введите фактическое количество только по пересчитанным позициям; пустое поле — без изменений.</div>
+      <div class="row"><input id="invQ" placeholder="Поиск по коду или наименованию" oninput="invFilter()" style="max-width:320px"><span class="spacer"></span><span id="invSum" class="muted"></span></div>
+      <div class="tbl-wrap"><table class="inv-table"><thead><tr><th>Код</th><th>Наименование</th><th>Ед.</th><th class="num">По учёту</th><th class="num">Факт</th><th class="num">Разница</th></tr></thead><tbody>
+      ${f.lines.map((l) => `<tr data-q="${esc((l.code + ' ' + l.name + ' ' + l.grp).toLowerCase())}"><td>${esc(l.code)}</td><td>${esc(l.name)}</td><td>${esc(l.unit)}</td>
+        <td class="num">${qty(l.qty)}</td><td class="num"><input class="inv-in" data-pid="${l.product_id}" inputmode="decimal" placeholder="${esc(qty(l.qty))}" oninput="invSum()"></td><td class="num" id="invd-${l.product_id}"></td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="row" style="margin-top:14px"><a class="btn" href="#/inventory">Отмена</a><span class="spacer"></span><button class="btn primary">Сохранить остатки</button></div></form>`);
+  invSum();
+});
+function invFilter() {
+  const q = $('#invQ').value.trim().toLowerCase();
+  for (const tr of $$('.inv-table tbody tr')) tr.style.display = !q || tr.dataset.q.includes(q) ? '' : 'none';
+}
+function invLines() {
+  const zero = $('#invF [name=zero_rest]').checked; const out = [];
+  for (const l of INV.lines) {
+    const el = $(`.inv-in[data-pid="${l.product_id}"]`); const v = el.value.trim();
+    if (v !== '') out.push({ product_id: l.product_id, qty: num(v), before: l.qty });
+    else if (zero && Math.abs(l.qty) > 0.0005) out.push({ product_id: l.product_id, qty: 0, before: l.qty });
+  }
+  return out;
+}
+function invSum() {
+  const ls = invLines(); const byId = Object.fromEntries(ls.map((l) => [l.product_id, l]));
+  for (const l of INV.lines) {
+    const x = byId[l.product_id]; const el = $('#invd-' + l.product_id); if (!el) continue;
+    const d = x ? x.qty - l.qty : null;
+    el.innerHTML = d === null ? '' : Math.abs(d) < 0.0005 ? '<span class="muted">0</span>' : `<b class="${d < 0 ? 'neg' : 'pos'}">${d > 0 ? '+' : ''}${qty(d)}</b>`;
+  }
+  const ch = ls.filter((l) => Math.abs(l.qty - l.before) >= 0.0005).length;
+  $('#invSum').textContent = `Внесено позиций: ${ls.length}, с расхождением: ${ch}`;
+}
+async function invSave() {
+  const ls = invLines();
+  if (!ls.length) { toast('Внесите фактическое количество хотя бы по одной позиции', true); return; }
+  if ($('#invF [name=zero_rest]').checked && !confirm('Все позиции склада без факта будут обнулены. Продолжить?')) return;
+  const b = { warehouse_id: INV.wid, comment: $('#invF [name=comment]').value, lines: ls.map((l) => ({ product_id: l.product_id, qty: l.qty })) };
+  const r = await run(() => POST('/api/inventories', b), 'Остатки сохранены');
+  S.dirty = false;
+  if (r.auto_reserved) toast(`Остатки сохранены. Зарезервировано под заявки: ${r.auto_reserved} поз.`);
+  location.hash = '#/inventory/' + r.id;
+}
+R('/inventory/(\\d+)', async (id) => {
+  const i = await GET('/api/inventories/' + id);
+  const diffCell = (l) => Math.abs(l.diff) < 0.0005 ? '<span class="muted">0</span>' : `<b class="${l.diff < 0 ? 'neg' : 'pos'}">${l.diff > 0 ? '+' : ''}${qty(l.diff)}</b>`;
+  mount(`<div class="row"><h1>Инвентаризация ${esc(i.number)}</h1><span class="spacer"></span><a class="btn" href="#/inventory">← Все инвентаризации</a></div>
+    <div class="card"><div class="form-grid"><div><span class="muted small">Склад</span><br>${esc(i.warehouse)}</div><div><span class="muted small">Когда</span><br>${fmtD(i.at)}</div>
+      <div><span class="muted small">Кто</span><br>${esc(i.user || '—')}</div><div class="wide"><span class="muted small">Комментарий</span><br>${esc(i.comment || '—')}</div></div></div>
+    ${table('invl', [{ k: 'code', t: 'Код' }, { k: 'name', t: 'Наименование' }, { k: 'unit', t: 'Ед.' }, { k: 'qty_before', t: 'Было по учёту', num: true },
+    { k: 'qty', t: 'Факт', num: true }, { k: 'diff', t: 'Разница', num: true, f: diffCell }], i.lines, { file: 'inventarizaciya_' + i.number })}`);
+});
 
 /* ============ Выгрузка всех данных в Excel ============ */
 async function exportAll() {
