@@ -13,8 +13,14 @@ shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(os.path.join(OUT, "py"))
 for f in ("db.py", "logic.py", "importer.py", "xlsx_writer.py", "server.py", "demo.py"):
     shutil.copy(os.path.join(APP, f), os.path.join(OUT, "py", f))
-for f in ("app.js", "style.css"):
+for f in ("app.js", "style.css", "pwa.js", "sw.js", "manifest.webmanifest"):
     shutil.copy(os.path.join(APP, "static", f), os.path.join(OUT, f))
+shutil.copytree(os.path.join(APP, "static", "icons"), os.path.join(OUT, "icons"))
+sw = open(os.path.join(OUT, "sw.js"), encoding="utf-8").read()
+extra = ", ".join(repr(x) for x in ["bridge.js"] + ["py/" + f for f in sorted(os.listdir(os.path.join(OUT, "py")))])
+sw = sw.replace("const SHELL = [", "const SHELL = [" + extra.replace("'", "'") + ", ", 1)
+assert "bridge.js" in sw
+open(os.path.join(OUT, "sw.js"), "w", encoding="utf-8").write(sw)
 shutil.copy(os.path.join(ROOT, "pages", "bridge.js"), os.path.join(OUT, "bridge.js"))
 html = open(os.path.join(APP, "static", "index.html"), encoding="utf-8").read()
 html = html.replace('href="/style.css"', 'href="style.css"')
