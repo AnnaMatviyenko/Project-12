@@ -115,3 +115,7 @@ td input, td select { width: 100%; padding: 5px 6px; }
 @media print { .topbar, .nav, .tbl-tools, .btn { display: none !important; } .main { margin: 0; } }
 #ordLines input, #poLines input { min-width: 80px; }
 #ordLines select, #poLines select { min-width: 220px; }
+label.check { flex-direction: row; align-items: center; gap: 8px; color: inherit; }
+label.check input { width: auto; }
+.export-all { margin-left: 12px; white-space: nowrap; }
+td.b { font-weight: 600; }
